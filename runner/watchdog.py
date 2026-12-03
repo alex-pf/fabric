@@ -3,8 +3,8 @@
 
 Логика по колонкам доски G1:
 - Todo        → один прогон продуктового цикла через hermes chat -q
-                (Implementation → Quality Gates → Self-Review, этапы 2–4 pipeline.md;
-                перед кодингом агент публикует план реализации комментарием в issue,
+                (после отдельного бесплатного Design → Implementation → Quality Gates → Self-Review;
+                перед кодингом watchdog сохраняет подтверждённый дизайн комментарием в issue,
                 карточку двигает в Need Review).
 - In Progress → при свободном локе карточка считается прерванной (429, таймаут,
                 падение прогона): возврат в Todo с cooldown и лимитом попыток
@@ -39,6 +39,7 @@ import sys
 import urllib.request
 
 import handoff
+import design
 
 DEVELOPER_HOME = "/opt/data/profiles/developer"
 MM_ENV = "/opt/data/factory/developer-mm.env"
@@ -81,7 +82,7 @@ query($projectId: ID!, $after: String) {
           id
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
           content {
-            ... on Issue { id number title url repository { name owner { login } } }
+            ... on Issue { id number title url repository { name visibility owner { login } } }
           }
         }
       }
@@ -122,14 +123,12 @@ query($projectId: ID!) {
 CYCLE_PROMPT = """Ты — Developer, разработчик продукта в контейнере фабрики Fabric, не диспетчер доски. Задача с доски продукта:
 #{number} {title} ({url}) в репозитории {repo}.
 
-Выполни продуктовый цикл по docs/pipeline.md (этапы 2–4, без Human Review):
+Выполни Implementation → Quality Gates → Self-Review по docs/pipeline.md:
 1. Переведи карточку проекта (id доски: {board}) в «In Progress» через gh api (GH_TOKEN в env).
-2. До начала кодинга опубликуй комментарием в issue подробный план реализации (gh issue comment):
-   как понял задачу и критерии приёмки, пошаговый план с затрагиваемыми файлами/модулями,
-   подход к тестам и проверке. Человек должен видеть намерение агента до появления кода.
+2. Прочти проверенный дизайн {design_url}. Реализуй именно этот дизайн; при существенном расхождении остановись и запроси уточнение.
 3. Реализуй задачу в ветке feature/{number}-... от свежего main: conventional commits, коммиты от pfbot13.
 4. Открой PR (структура: что сделано / как проверено / критерии приёмки / self-review), заполни self-review,
-   сошлись в PR на комментарий с планом.
+   сошлись в PR на {design_url} и сопоставь изменения и тесты с критериями дизайна.
 5. Проверки должны быть зелёными — чини сам. НЕ мёржи PR.
 6. Переведи карточку в «Need Review».
 
@@ -138,8 +137,7 @@ CYCLE_PROMPT = """Ты — Developer, разработчик продукта в
 - Ветка feature/{number}-* уже существует (локально или на origin) — продолжай в ней с текущего состояния
   (git status, git log), не начинай с нуля и не пересоздавай ветку.
 - PR по задаче уже открыт — НЕ создавай новый: доведи checks до зелёных и переведи карточку в «Need Review».
-- Комментарий с планом уже опубликован — не дублируй; если фактический план изменился,
-  опубликуй уточняющий комментарий.
+- Не дублируй дизайн и не меняй согласованный объём работ.
 
 Ограничения: действуй как pfbot13; никаких действий от имени alex-pf. Если для продолжения нужен человек, оставь карточку в In Progress, опубликуй в этой issue
 отдельный комментарий: первая строка ровно <!-- fabric:needs-human -->, затем с новой строки
@@ -333,16 +331,35 @@ def run_cycle(project_id: str, item: dict, state: dict) -> None:
     if DRY_RUN:
         print("dry-run: цикл не запускается")
         return
-    prompt = CYCLE_PROMPT.format(
+    key = handoff.issue_key(item)
+    wait = state.get('human_waits', {}).get(key, {})
+    try:
+        design_url = design.ensure(api, item, wait)
+        if not any(it['id'] == item['id'] and status_of(it) == status_of(item) for it in fetch_items(project_id)):
+            print(f'{key}: карточка перемещена во время Design — implementation не стартует')
+            return
+    except design.Waiting:
+        if status_of(item) == 'Todo' and any(it['id'] == item['id'] and status_of(it) == 'Todo'
+                                              for it in fetch_items(project_id)):
+            move_card(project_id, item, 'In Progress')
+        return
+    except Exception as exc:
+        # Не расходуем ответ Alex и не блокируем очередь из-за одной карточки.
+        state.setdefault('design_retry', {})[key] = (utcnow() + timedelta(minutes=QUOTA_BACKOFF_MIN)).isoformat()
+        print(f"{key}: Design закрыт ({type(exc).__name__}: {exc if isinstance(exc, design.GateError) else 'ошибка транспорта/данных'}); повтор после паузы", file=sys.stderr)
+        return
+    state.get('design_retry', {}).pop(key, None)
+    prompt = CYCLE_PROMPT.format(design_url=design_url,
         number=issue["number"], title=issue["title"], url=issue["url"],
         repo=issue["repository"]["name"], board=project_id,
     )
-    wait = state.get('human_waits', {}).get(handoff.issue_key(item), {})
+
     if wait.get('answer'):
-        answer = wait['answer']
-        prompt += (f"\nПродолжи ту же задачу и ветку. Вопрос: {wait['problem']}\n"
-                   f"Ответ Alex ({answer['source']}): {answer['text']}\n"
-                   "Это уточнение задачи, не разрешение на merge/deploy. Не публикуй приватную переписку.")
+        if not wait['problem'].startswith('Design: '):
+            answer = wait['answer']
+            prompt += (f"\nПродолжи ту же задачу и ветку. Вопрос: {wait['problem']}\n"
+                       f"Ответ Alex ({answer['source']}): {answer['text']}\n"
+                       "Это уточнение задачи, не разрешение на merge/deploy. Не публикуй приватную переписку.")
         wait['dispatched'] = True
         save_state(state)  # Повторный запуск после обрыва идёт через штатное восстановление.
     try:
@@ -437,7 +454,11 @@ def main() -> int:
 
     requeue_interrupted(project_id, items, state)
 
-    todo = ready + todo
+    retry = state.setdefault('design_retry', {})
+    for key in list(retry):
+        if utcnow() >= datetime.fromisoformat(retry[key]):
+            del retry[key]
+    todo = [it for it in ready + todo if handoff.issue_key(it) not in retry]
     if todo and quota_active(state):
         print("пауза по квоте LLM — циклы не стартуют", file=sys.stderr)
     elif todo:

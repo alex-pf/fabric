@@ -22,6 +22,13 @@ class HandoffTest(unittest.TestCase):
         self.comments = []
         self.posts = {}
         self.prompts = []
+        self.design_inputs = []
+        self.design_question = False
+        self.issue_body = '## Критерии приёмки\n- Результат виден'
+        self.private = False
+        self.receipt_broken = False
+        self.edit_during_design = False
+        self.withdraw_during_design = False
         self.mm_down = False
         self.second_page = False
         case = self
@@ -54,6 +61,22 @@ urllib.request.urlopen(req).read()
         cli.chmod(0o700)
 
     def route(self, path, body, auth):
+        if path == '/design':
+            self.design_inputs.append(body)
+            if self.edit_during_design:
+                self.issue_body += '\n- Новый критерий'
+            if self.withdraw_during_design:
+                self.status = 'Backlog'
+            return ['google/gemma-4-31b-it:free', 'gen-fixture', self.document()]
+        if path == '/repos/alex-pf/g1/issues/42':
+            return {'title': 'Task', 'body': self.issue_body}
+        if path == '/repos/alex-pf/g1/git/trees/HEAD?recursive=1':
+            return {'truncated': False, 'tree': [{'type': 'blob', 'path': 'docs/ux.md', 'sha': 'abc', 'size': 7, 'mode': '100644'}]}
+        if path == '/repos/alex-pf/g1/git/blobs/abc':
+            return {'encoding': 'base64', 'content': 'VVggc3BlYw=='}
+        if path.startswith('/repos/alex-pf/g1/issues/comments/'):
+            result = self.comments[int(path.rsplit('/',1)[1])-1]
+            return dict(result, body='другой текст') if self.receipt_broken else result
         if path == '/cycle':
             self.prompts.append(body)
             if len(self.prompts) == 1:
@@ -66,12 +89,13 @@ urllib.request.urlopen(req).read()
             query = body['query']
             if 'items(first:' in query:
                 item = {'id': 'item', 'fieldValueByName': {'name': self.status}, 'content': {'id': 'issue', 'number': 42, 'title': 'Task', 'url': 'https://github.com/alex-pf/g1/issues/42', 'repository': {'name': 'g1', 'owner': {'login': 'alex-pf'}}}}
+                item['content']['repository']['visibility'] = 'PRIVATE' if self.private else 'PUBLIC'
                 more = self.second_page and not body['variables'].get('after')
                 return {'data': {'node': {'items': {'nodes': [] if more else [item], 'pageInfo': {
                     'hasNextPage': more, 'endCursor': 'next' if more else None}}}}}
             if 'mutation' in query:
                 self.status = body['variables']['optionId']
-            return {'data': {'node': {'field': {'id': 'field', 'options': [{'id': 'Todo', 'name': 'Todo'}]}}}}
+            return {'data': {'node': {'field': {'id': 'field', 'options': [{'id': s, 'name': s} for s in ('Todo','In Progress')]}}}}
         if path.split('?')[0] == '/repos/alex-pf/g1/issues/42/comments':
             self.assertEqual(auth, 'bearer fake-gh')
             if body is not None:
@@ -94,10 +118,19 @@ urllib.request.urlopen(req).read()
         raise AssertionError(path)
 
     def comment(self, author, text):
-        self.comments.append({'id': len(self.comments)+1, 'user': {'login': author}, 'body': text})
+        n = len(self.comments)+1
+        self.comments.append({'id': n, 'user': {'login': author}, 'body': text, 'html_url': f'https://github.com/alex-pf/g1/issues/42#issuecomment-{n}'})
+
+    def document(self):
+        if self.design_question and len(self.design_inputs) == 1:
+            return 'Вопрос: Нужно ли показывать результат сразу?'
+        return ('## Цель и границы\nТолько отображение результата.\n## Критерии приёмки\nAC1: Результат виден → вывести → проверить текст.\n'
+                '## Технические решения\nИзменить виджет результата.\n## План тестов\nНажать кнопку и проверить текст.\n'
+                '## Риски, конфликты и вопросы\nКонфликтов нет.\nСтатус: готово')
 
     def tick(self):
-        cmd = f'''import watchdog as w
+        cmd = f'''import json, urllib.request, watchdog as w
+w.design.generate=lambda skill, context: json.load(urllib.request.urlopen(urllib.request.Request({self.url!r}+'/design',data=json.dumps([skill,context]).encode())))
 w.API={self.url!r}; w.GRAPHQL=w.API+'/graphql'
 w.DEVELOPER_HOME={str(self.root/'developer')!r}; w.MM_ENV={str(self.root/'developer-mm.env')!r}
 raise SystemExit(w.main())'''
@@ -121,6 +154,8 @@ raise SystemExit(w.main())'''
         self.assertEqual((data/'state.db').read_text(), 'scheduler sessions')
         self.assertEqual((profile/'config.yaml').read_text(), 'model: example\n')
         self.assertEqual((self.root/'calls').read_text().count('gateway run'), 1)
+        for path in ('design.py', 'skills/detailed-design/SKILL.md', 'design-profile/config.yaml'):
+            self.assertEqual((data/'scripts'/path).read_bytes(), (RUNNER/path).read_bytes())
 
     def test_wait_survives_restart_without_retry_or_duplicate_dm(self):
         self.tick()
@@ -134,6 +169,64 @@ raise SystemExit(w.main())'''
         self.assertEqual(self.prompts[0][1:], [str(self.root/'developer'), None])
         self.assertIn('Ты — Developer', self.prompts[0][0][-1])
         self.assertIn('<!-- fabric:needs-human -->', self.prompts[0][0][-1])
+
+    def test_published_design_precedes_code_and_survives_restart(self):
+        self.tick()
+        self.assertEqual(len(self.design_inputs), 1)
+        skill, ctx = self.design_inputs[0]
+        self.assertIn('Детальное проектирование', skill)
+        self.assertIn('UX spec', str(ctx))
+        self.assertIn('Результат виден', str(ctx))
+        self.assertIn('gen-fixture', self.comments[0]['body'])
+        self.assertIn(self.comments[0]['html_url'], self.prompts[0][0][-1])
+        self.tick()
+        self.posts['answer'] = dict(id='answer', user_id='alex-id', channel_id='direct', root_id='root0', message='Приватный выбор')
+        self.tick()
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(len(self.design_inputs), 1)
+        self.assertNotIn('Приватный выбор', str(self.comments))
+
+    def test_missing_criterion_in_matrix_closes_gate(self):
+        self.issue_body += '\n- Счётчик доступен с клавиатуры'
+        self.tick()
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(self.comments, [])
+
+    def test_private_repo_does_not_send_design_inputs(self):
+        self.private = True
+        self.tick()
+        self.assertEqual(self.design_inputs, [])
+        self.assertEqual(self.prompts, [])
+
+    def test_withdrawn_card_during_design_does_not_start_paid_cycle(self):
+        self.withdraw_during_design = True
+        self.tick()
+        self.assertEqual(self.prompts, [])
+
+    def test_changed_issue_during_generation_does_not_start_paid_cycle(self):
+        self.edit_during_design = True
+        self.tick()
+        self.assertEqual(self.prompts, [])
+
+    def test_failed_publication_readback_prevents_paid_start(self):
+        self.receipt_broken = True
+        self.tick()
+        self.assertEqual(self.prompts, [])
+
+    def test_design_blocker_waits_and_uses_only_public_part_of_dm(self):
+        self.design_question = True
+        self.tick()
+        self.tick()
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(len(self.posts), 1)
+        self.posts['answer'] = dict(id='answer', user_id='alex-id', channel_id='direct', root_id='root0',
+                                    message='Для дизайна: Показывать сразу.\nЧастная деталь')
+        self.tick()
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn('Показывать сразу.', str(self.design_inputs[-1]))
+        self.assertNotIn('Частная деталь', str(self.design_inputs))
+        self.assertNotIn('Частная деталь', str(self.comments))
+        self.assertNotIn('Частная деталь', str(self.prompts))
 
     def test_recovers_dm_after_lost_post_receipt(self):
         self.tick()

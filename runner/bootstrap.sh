@@ -47,6 +47,10 @@ fi
 
 echo "== 5/6 Первичная настройка Hermes (том данных)"
 mkdir -p "${FACTORY_HOME}/hermes-data"
+install -d -m 700 -o 10000 -g 10000 "${FACTORY_HOME}/hermes-data/factory"
+if [[ ! -s "${FACTORY_HOME}/hermes-data/factory/design-openrouter.key" ]]; then
+  echo "!! Design остановлен до установки отдельного бесплатного ключа: см. runner/README.md, раздел «Бесплатный Design»."
+fi
 # Внутри образа Hermes работает под UID 10000 — том должен принадлежать ему,
 # иначе контейнер не прочитает .env/auth.json (PermissionError в логах).
 if [ -f "${FACTORY_HOME}/.env" ] && [ ! -f "${FACTORY_HOME}/hermes-data/.env" ]; then
