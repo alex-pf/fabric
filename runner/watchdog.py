@@ -37,6 +37,11 @@ import os
 import subprocess
 import sys
 import urllib.request
+
+import handoff
+
+DEVELOPER_HOME = "/opt/data/profiles/developer"
+MM_ENV = "/opt/data/factory/developer-mm.env"
 from datetime import datetime, timedelta, timezone
 
 API = "https://api.github.com"
@@ -67,10 +72,11 @@ def load_env_fallback(path: str = "/opt/data/.env") -> None:
 load_env_fallback()
 
 ITEMS_QUERY = """
-query($projectId: ID!) {
+query($projectId: ID!, $after: String) {
   node(id: $projectId) {
     ... on ProjectV2 {
-      items(first: 50) {
+      items(first: 50, after: $after) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           id
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
@@ -113,7 +119,7 @@ query($projectId: ID!) {
 }
 """
 
-CYCLE_PROMPT = """Ты — раннер фабрики Fabric. Задача с доски продукта:
+CYCLE_PROMPT = """Ты — Developer, разработчик продукта в контейнере фабрики Fabric, не диспетчер доски. Задача с доски продукта:
 #{number} {title} ({url}) в репозитории {repo}.
 
 Выполни продуктовый цикл по docs/pipeline.md (этапы 2–4, без Human Review):
@@ -135,7 +141,9 @@ CYCLE_PROMPT = """Ты — раннер фабрики Fabric. Задача с �
 - Комментарий с планом уже опубликован — не дублируй; если фактический план изменился,
   опубликуй уточняющий комментарий.
 
-Ограничения: действуй как pfbot13; никаких действий от имени alex-pf. Если задача неясна — комментарием в issue спроси автора и оставь карточку в In Progress."""
+Ограничения: действуй как pfbot13; никаких действий от имени alex-pf. Если для продолжения нужен человек, оставь карточку в In Progress, опубликуй в этой issue
+отдельный комментарий: первая строка ровно <!-- fabric:needs-human -->, затем с новой строки
+конкретный вопрос без секретов. Остановись. Не пиши в Mattermost сам."""
 
 
 def graphql(query: str, variables: dict) -> dict:
@@ -167,16 +175,17 @@ def api(method: str, path: str, payload: dict | None = None) -> dict:
 
 
 def fetch_items(project_id: str) -> list:
-    data = graphql(ITEMS_QUERY, {"projectId": project_id})
-    node = data.get("data", {}).get("node")
-    if node is None:
-        # Молчаливый выход здесь маскировал недоступность доски (бот не в коллабораторах проекта).
-        raise RuntimeError(
-            f"доска {project_id} недоступна для токена (node=null): "
-            "проверь, что бот добавлен в коллабораторы проекта"
-        )
-    nodes = node.get("items", {}).get("nodes", [])
-    return [it for it in nodes if it.get("content")]
+    after, items = None, []
+    while True:
+        data = graphql(ITEMS_QUERY, {"projectId": project_id, "after": after})
+        node = data.get("data", {}).get("node")
+        if node is None or data.get('errors'):
+            raise RuntimeError(f"доска {project_id} недоступна: проверь доступ бота")
+        page = node['items']
+        items.extend(it for it in page['nodes'] if (it.get('content') or {}).get('repository'))
+        if not page['pageInfo']['hasNextPage']:
+            return items
+        after = page['pageInfo']['endCursor']
 
 
 def status_of(item: dict) -> str:
@@ -252,7 +261,7 @@ def load_state() -> dict:
     try:
         with open(RESUME_STATE) as fh:
             state = json.load(fh)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         state = {}
     state.setdefault("cards", {})
     state.setdefault("quota_until", None)
@@ -264,7 +273,7 @@ def save_state(state: dict) -> None:
         return
     os.makedirs(os.path.dirname(RESUME_STATE), exist_ok=True)
     tmp = RESUME_STATE + ".tmp"
-    with open(tmp, "w") as fh:
+    with open(tmp, "w", opener=lambda p, flags: os.open(p, flags, 0o600)) as fh:
         json.dump(state, fh, ensure_ascii=False, indent=1)
     os.replace(tmp, RESUME_STATE)
 
@@ -308,7 +317,7 @@ def requeue_interrupted(project_id: str, items: list, state: dict) -> None:
                 repo = issue["repository"]
                 api("POST",
                     f"/repos/{repo['owner']['login']}/{repo['name']}/issues/{num}/comments",
-                    {"body": f"Автовозобновление исчерпало {MAX_RESUME_ATTEMPTS} попыток — задача "
+                    {"body": f"{handoff.MARK}\nАвтовозобновление исчерпало {MAX_RESUME_ATTEMPTS} попыток — задача "
                              "остаётся в In Progress, нужен человек (см. alex-pf/fabric#21)."})
             continue
         entry["attempts"] += 1
@@ -320,7 +329,7 @@ def requeue_interrupted(project_id: str, items: list, state: dict) -> None:
 
 def run_cycle(project_id: str, item: dict, state: dict) -> None:
     issue = item["content"]
-    print(f"задача в Todo: #{issue['number']} {issue['title']} — запуск цикла")
+    print(f"задача: #{issue['number']} {issue['title']} — запуск цикла")
     if DRY_RUN:
         print("dry-run: цикл не запускается")
         return
@@ -328,15 +337,25 @@ def run_cycle(project_id: str, item: dict, state: dict) -> None:
         number=issue["number"], title=issue["title"], url=issue["url"],
         repo=issue["repository"]["name"], board=project_id,
     )
+    wait = state.get('human_waits', {}).get(handoff.issue_key(item), {})
+    if wait.get('answer'):
+        answer = wait['answer']
+        prompt += (f"\nПродолжи ту же задачу и ветку. Вопрос: {wait['problem']}\n"
+                   f"Ответ Alex ({answer['source']}): {answer['text']}\n"
+                   "Это уточнение задачи, не разрешение на merge/deploy. Не публикуй приватную переписку.")
+        wait['dispatched'] = True
+        save_state(state)  # Повторный запуск после обрыва идёт через штатное восстановление.
     try:
         proc = subprocess.run(["hermes", "chat", "-q", prompt],
-                              timeout=CYCLE_TIMEOUT, capture_output=True, text=True)
+                              timeout=CYCLE_TIMEOUT, capture_output=True, text=True,
+                              env=dict(os.environ, HERMES_HOME=DEVELOPER_HOME))
     except subprocess.TimeoutExpired:
         print(f"#{issue['number']}: цикл превысил {CYCLE_TIMEOUT}с — карточка останется "
               "в In Progress и будет возобновлена следующими тиками", file=sys.stderr)
         return
     output = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    print("\n".join(output.splitlines()[-15:]))  # хвост прогона — в лог тика
+    if not wait.get("answer"):
+        print("\n".join(output.splitlines()[-15:]))  # хвост прогона — в лог тика
     if any(marker in output.lower() for marker in QUOTA_MARKERS):
         state["quota_until"] = (utcnow() + timedelta(minutes=QUOTA_BACKOFF_MIN)).isoformat()
         print(f"квота LLM исчерпана — пауза стартов циклов на {QUOTA_BACKOFF_MIN} мин "
@@ -345,20 +364,54 @@ def run_cycle(project_id: str, item: dict, state: dict) -> None:
         print(f"#{issue['number']}: цикл завершился с кодом {proc.returncode}", file=sys.stderr)
 
 
+def human_waits(items, state):
+    held, ready = set(), []
+    waits = state.setdefault("human_waits", {})
+    for item in items:
+        key = handoff.issue_key(item)
+        if not key.startswith("alex-pf/g1#"):
+            continue
+        if status_of(item) not in ("In Progress", "Todo"):
+            if key in waits:
+                waits[key] = {"id": waits[key]['id'], "dispatched": True}
+            continue
+        entry = waits.get(key, {})
+        comments = []
+        try:
+            comments = handoff.history(api, key)
+            q = handoff.question(comments)
+            if q and q[0] > entry.get("id", 0):
+                entry = waits[key] = {"id": q[0], "problem": q[1]}
+            if not entry or entry.get("dispatched"):
+                continue
+        except Exception as exc:
+            print(f"{key}: ошибка чтения issue ({type(exc).__name__})", file=sys.stderr)
+        held.add(item['id'])  # При недоступной истории не принимаем паузу за обрыв.
+        if not entry or DRY_RUN:
+            continue
+        answer = entry.get("answer") or next((
+            {"source": "GitHub", "id": c['id'], "text": c['body']} for c in comments
+            if c['id'] > entry['id'] and c['user']['login'] == 'alex-pf' and c['body'].strip()), None)
+        try:
+            mm = handoff.Mattermost(MM_ENV)
+            if "thread" not in entry:
+                entry["thread"] = mm.notify(key, entry['id'], entry['problem'])
+                save_state(state)
+            if not answer:
+                answer = mm.reply(*entry['thread'])
+        except Exception as exc:
+            print(f"{key}: Mattermost недоступен ({type(exc).__name__})", file=sys.stderr)
+        if answer and not entry.get("dispatched"):
+            entry['answer'] = answer
+            ready.append(item)
+    return held, ready
+
+
 def main() -> int:
     project_id = os.environ.get("BOARD_PROJECT_ID")
     if not project_id:
         print("BOARD_PROJECT_ID не задан — пропуск тика", file=sys.stderr)
         return 0
-
-    items = fetch_items(project_id)
-    state = load_state()
-    todo = [it for it in items if status_of(it) == "Todo"]
-    approved = [it for it in items if status_of(it).lower() == "approved"]
-    interrupted = [it for it in items if status_of(it) == "In Progress"]
-
-    if not todo and not approved and not interrupted:
-        return 0  # пустой тик — без LLM
 
     lock = open(TICK_LOCK, "w")
     try:
@@ -368,6 +421,12 @@ def main() -> int:
         print("предыдущий цикл ещё выполняется — пропуск тика", file=sys.stderr)
         return 0
 
+    items = fetch_items(project_id)
+    state = load_state()
+    held, ready = human_waits(items, state)
+    items = [it for it in items if it['id'] not in held]
+    todo = [it for it in items if status_of(it) == "Todo"]
+    approved = [it for it in items if status_of(it).lower() == "approved"]
     for item in approved:  # решения человека исполняем в первую очередь
         try:
             merge_approved(item)
@@ -378,6 +437,7 @@ def main() -> int:
 
     requeue_interrupted(project_id, items, state)
 
+    todo = ready + todo
     if todo and quota_active(state):
         print("пауза по квоте LLM — циклы не стартуют", file=sys.stderr)
     elif todo:

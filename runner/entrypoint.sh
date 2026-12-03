@@ -9,7 +9,13 @@ set -euo pipefail
 
 DATA=/opt/data
 mkdir -p "$DATA/scripts"
-cp /opt/fabric/runner/watchdog.py "$DATA/scripts/watchdog.py"
+cp /opt/fabric/runner/{watchdog,handoff}.py "$DATA/scripts/"
+profile="$DATA/profiles/developer"
+install -d -m 700 "$profile"
+# Стартовая конфигурация только из этого раннера; дальнейшие настройки независимы.
+if [[ ! -e "$profile/config.yaml" && -f "$DATA/config.yaml" ]]; then
+  install -m 600 "$DATA/config.yaml" "$profile/config.yaml"
+fi
 
 # Регистрация cron, только если job с таким именем ещё не существует.
 if ! hermes cron list 2>/dev/null | grep -q "fabric-board-watchdog"; then
