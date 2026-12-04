@@ -194,10 +194,13 @@ raise SystemExit(w.main())'''
         (data/'config.yaml').write_text('model: example\n')
         (data/'state.db').write_text('scheduler sessions')
         cli = self.root/'hermes'
-        cli.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n')
-        script = (RUNNER/'entrypoint.sh').read_text().replace('DATA=/opt/data', f'DATA={data}').replace('/opt/fabric/runner', str(RUNNER))
-        subprocess.run(['bash','-ec',script], check=True, env={'PATH': str(self.root)+':'+os.defpath,
-                                                               'CALLS': str(self.root/'calls')})
+        cli.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n' +
+                       'if [ "$2" = create ]; then mkdir -p "$HERMES_HOME/cron"; ' +
+                       '''printf '%s' '{"jobs":[{"id":"created","name":"fabric-board-watchdog","script":"watchdog.py","no_agent":true,"enabled":true,"deliver":"local","schedule":{"kind":"cron","expr":"*/3 * * * *"}}]}' > "$HERMES_HOME/cron/jobs.json"; fi\n''')
+        subprocess.run(['bash','-ec','umask 077; exec bash "$1"', 'test', RUNNER/'provision.sh'], check=True, env={'PATH': str(self.root)+':'+os.defpath,
+                                                               'HERMES_HOME': str(data), 'CALLS': str(self.root/'calls')})
+        for helper in ('design.py', 'handoff.py'):
+            self.assertEqual((data/'scripts'/helper).stat().st_mode & 0o777, 0o640)
         profile = data/'profiles/developer'
         self.assertFalse(profile.is_symlink())
         self.assertFalse((profile/'state.db').exists())

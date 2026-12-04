@@ -38,6 +38,10 @@ import subprocess
 import sys
 import urllib.request
 
+# docker exec defaults to root; do not even import modules from the writable volume.
+if __name__ == '__main__' and os.geteuid() == 0:
+    sys.exit('watchdog: use docker exec --user 10000:10000; refusing to run as root')
+
 import handoff
 import design
 
