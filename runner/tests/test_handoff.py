@@ -1,5 +1,8 @@
 """Полные тики отдельными процессами; сеть только на loopback, Hermes — дубль CLI."""
 import json
+import io
+import zipfile
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -22,6 +25,8 @@ class HandoffTest(unittest.TestCase):
         self.comments = []
         self.posts = {}
         self.prompts = []
+        self.results = {}
+        self.sha = "b"*40
         self.design_inputs = []
         self.design_question = False
         self.issue_body = '## Критерии приёмки\n- Результат виден'
@@ -61,6 +66,29 @@ urllib.request.urlopen(req).read()
         cli.chmod(0o700)
 
     def route(self, path, body, auth):
+        if path.startswith('/repos/alex-pf/g1/contents/.github/workflows/fabric-design.yml?ref='):
+            import base64
+            wf = (RUNNER/'templates/g1/fabric-design.yml').read_bytes().replace(b'FABRIC_COMMIT_SHA', b'a'*40)
+            return dict(type='file',encoding='base64',content=base64.b64encode(wf).decode())
+        if path == '/repos/alex-pf/g1':
+            return {'visibility':'public','default_branch':'main'}
+        if path == '/repos/alex-pf/g1/git/ref/heads/main':
+            return {'object':{'sha':self.sha}}
+        if '/actions/workflows/fabric-design.yml/runs?' in path:
+            return {'workflow_runs':[v['run'] for v in reversed(list(self.results.values()))], 'total_count':len(self.results)}
+        if path.endswith('/dispatches'):
+            version = body['inputs']['version']
+            rid = len(self.results)+1
+            self.results[rid] = {'run':dict(repository={'full_name':'alex-pf/g1'}, head_repository={'full_name':'alex-pf/g1'},
+                head_branch='main',head_sha=self.sha,path='.github/workflows/fabric-design.yml',event='workflow_dispatch',
+                display_title=f'Design #42 {version}',status='completed',conclusion='success',id=rid,run_attempt=1), 'version':version}
+            return {}
+        if '/artifacts?name=' in path:
+            rid = int(path.split('/runs/')[1].split('/')[0]); raw = self.results[rid]['raw']
+            return {'total_count':1,'artifacts':[dict(name=f'design-{rid}-1',expired=False,id=rid,size_in_bytes=len(raw),
+                                                     digest='sha256:'+hashlib.sha256(raw).hexdigest())]}
+        if path.startswith('/archive/'):
+            return list(self.results[int(path.split('/')[-1])]['raw'])
         if path == '/design':
             self.design_inputs.append(body)
             if self.edit_during_design:
@@ -69,8 +97,8 @@ urllib.request.urlopen(req).read()
                 self.status = 'Backlog'
             return ['google/gemma-4-31b-it:free', 'gen-fixture', self.document()]
         if path == '/repos/alex-pf/g1/issues/42':
-            return {'title': 'Task', 'body': self.issue_body}
-        if path == '/repos/alex-pf/g1/git/trees/HEAD?recursive=1':
+            return {'title': 'Task', 'body': self.issue_body, 'state':'open'}
+        if path == '/repos/alex-pf/g1/git/trees/'+self.sha+'?recursive=1':
             return {'truncated': False, 'tree': [{'type': 'blob', 'path': 'docs/ux.md', 'sha': 'abc', 'size': 7, 'mode': '100644'}]}
         if path == '/repos/alex-pf/g1/git/blobs/abc':
             return {'encoding': 'base64', 'content': 'VVggc3BlYw=='}
@@ -128,15 +156,37 @@ urllib.request.urlopen(req).read()
                 '## Технические решения\nИзменить виджет результата.\n## План тестов\nНажать кнопку и проверить текст.\n'
                 '## Риски, конфликты и вопросы\nКонфликтов нет.\nСтатус: готово')
 
-    def tick(self):
+    def tick(self, *, run_worker=True):
         cmd = f'''import json, urllib.request, watchdog as w
-w.design.generate=lambda skill, context: json.load(urllib.request.urlopen(urllib.request.Request({self.url!r}+'/design',data=json.dumps([skill,context]).encode())))
+w.design.archive=lambda rid: bytes(w.api('GET','/archive/'+str(rid)))
 w.API={self.url!r}; w.GRAPHQL=w.API+'/graphql'
 w.DEVELOPER_HOME={str(self.root/'developer')!r}; w.MM_ENV={str(self.root/'developer-mm.env')!r}
 raise SystemExit(w.main())'''
         subprocess.run([sys.executable, '-c', cmd], cwd=RUNNER, check=True, capture_output=True, text=True, timeout=10,
                        env={'PATH': str(self.root)+':'+os.defpath, 'GH_TOKEN': 'fake-gh', 'BOARD_PROJECT_ID': 'board',
                             'RESUME_STATE': str(self.root/'state.json'), 'TICK_LOCK': str(self.root/'lock')})
+
+        # A separate worker builds public context, then the next watchdog tick consumes the artifact.
+        if not run_worker:
+            return
+        for rid, entry in list(self.results.items()):
+            if 'raw' in entry:
+                continue
+            from unittest.mock import patch
+            sys.path.insert(0,str(RUNNER))
+            import hosted_design as hosted
+            def api(method, path, payload=None):
+                return self.route(path, payload, 'bearer fake-gh')
+            with patch.object(hosted, 'generate', lambda skill, ctx: self.route('/design', [skill,ctx], None)):
+                result = hosted.infer(hosted.prepare(api, '42', entry['version'], self.sha, rid, 1))
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w') as archive:
+                archive.writestr('result.json', json.dumps(result))
+            entry['raw'] = buf.getvalue()
+            state = json.loads((self.root/'state.json').read_text())
+            state.pop('design_retry', None)  # Simulate the next scheduled tick.
+            (self.root/'state.json').write_text(json.dumps(state))
+            self.tick(run_worker=False)
 
     def test_entrypoint_provisions_isolated_home_without_another_gateway(self):
         data = self.root/'data'
@@ -154,7 +204,7 @@ raise SystemExit(w.main())'''
         self.assertEqual((data/'state.db').read_text(), 'scheduler sessions')
         self.assertEqual((profile/'config.yaml').read_text(), 'model: example\n')
         self.assertEqual((self.root/'calls').read_text().count('gateway run'), 1)
-        for path in ('design.py', 'skills/detailed-design/SKILL.md', 'design-profile/config.yaml'):
+        for path in ('design.py', 'skills/detailed-design/SKILL.md', 'design-profile/config.yaml', 'templates/g1/fabric-design.yml'):
             self.assertEqual((data/'scripts'/path).read_bytes(), (RUNNER/path).read_bytes())
 
     def test_wait_survives_restart_without_retry_or_duplicate_dm(self):
@@ -185,6 +235,14 @@ raise SystemExit(w.main())'''
         self.assertEqual(len(self.prompts), 2)
         self.assertEqual(len(self.design_inputs), 1)
         self.assertNotIn('Приватный выбор', str(self.comments))
+
+    def test_worker_rejects_stale_version_before_inference(self):
+        sys.path.insert(0,str(RUNNER))
+        import hosted_design as hosted
+        from unittest.mock import patch
+        with patch.object(hosted, 'generate') as model, self.assertRaises(hosted.GateError):
+            hosted.infer(hosted.prepare(lambda m,p: self.route(p,None,'bearer fake-gh'), '42','0'*64,self.sha,1,1))
+        model.assert_not_called()
 
     def test_missing_criterion_in_matrix_closes_gate(self):
         self.issue_body += '\n- Счётчик доступен с клавиатуры'

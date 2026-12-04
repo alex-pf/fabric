@@ -338,6 +338,10 @@ def run_cycle(project_id: str, item: dict, state: dict) -> None:
         if not any(it['id'] == item['id'] and status_of(it) == status_of(item) for it in fetch_items(project_id)):
             print(f'{key}: карточка перемещена во время Design — implementation не стартует')
             return
+    except design.Pending:
+        # Опрос без QUOTA_BACKOFF; короткая пауза оставляет очереди другие карточки.
+        state.setdefault('design_retry', {})[key] = (utcnow() + timedelta(minutes=4)).isoformat()
+        return
     except design.Waiting:
         if status_of(item) == 'Todo' and any(it['id'] == item['id'] and status_of(it) == 'Todo'
                                               for it in fetch_items(project_id)):

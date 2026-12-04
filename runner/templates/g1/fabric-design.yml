@@ -1,0 +1,49 @@
+name: Fabric Design
+run-name: 'Design #${{ inputs.issue }} ${{ inputs.version }}'
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: G1 issue number
+        required: true
+        type: string
+      version:
+        description: Public context SHA-256
+        required: true
+        type: string
+permissions:
+  contents: read
+  issues: read
+concurrency:
+  group: fabric-design-${{ inputs.issue }}-${{ inputs.version }}
+  cancel-in-progress: false
+jobs:
+  design:
+    if: github.repository == 'alex-pf/g1' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: fabric-design
+    steps:
+      - name: Fetch reviewed Fabric only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alex-pf/fabric
+          ref: FABRIC_COMMIT_SHA
+          persist-credentials: false
+      - name: Rebuild public context from GitHub
+        env:
+          ISSUE: ${{ inputs.issue }}
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -Es runner/hosted_design.py prepare
+      - name: Generate text without tools
+        env:
+          OPENROUTER_KEY_FOR_DEVELOPER: ${{ secrets.OPENROUTER_KEY_FOR_DEVELOPER }}
+        run: python3 -Es runner/hosted_design.py infer
+      - name: Publish receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: design-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+          retention-days: 30

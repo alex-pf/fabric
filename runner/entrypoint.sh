@@ -10,7 +10,7 @@ set -euo pipefail
 DATA=/opt/data
 mkdir -p "$DATA/scripts"
 cp /opt/fabric/runner/{watchdog,handoff,design}.py "$DATA/scripts/"
-for asset in design-profile/config.yaml skills/detailed-design/SKILL.md; do
+for asset in design-profile/config.yaml skills/detailed-design/SKILL.md templates/g1/fabric-design.yml; do
   install -D -m 644 "/opt/fabric/runner/$asset" "$DATA/scripts/$asset"
 done
 profile="$DATA/profiles/developer"

@@ -9,7 +9,7 @@ from unittest.mock import patch
 RUNNER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RUNNER))
 import watchdog as w
-import design
+import hosted_design as design
 from urllib.error import HTTPError
 
 ITEM = {'id': 'item', 'content': {'id': 'issue', 'number': 42, 'title': 'Task',
@@ -82,17 +82,16 @@ class FreeChain(unittest.TestCase):
         for route in ({'provider':'openrouter','model':'someone/paid'},
                       {'provider':'openrouter','model':self.backup,'base_url':'https://example.invalid'}):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as tmp:
-                cfg = json.loads(design.CONFIG.read_text())
+                cfg = json.loads(w.design.CONFIG.read_text())
                 cfg['fallback_providers'] = [route]
                 path = Path(tmp)/'config.yaml'
                 path.write_text(json.dumps(cfg))
-                with patch.object(design, 'CONFIG', path), self.assertRaises(design.GateError):
+                with patch.object(w.design, 'CONFIG', path), self.assertRaises(design.GateError):
                     self.invoke()
                 self.assertEqual(self.requests, [])
 
     def test_dedicated_key_missing_never_uses_ambient_openrouter_key(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', {'OPENROUTER_API_KEY':'ambient'}), \
-                patch.object(design, 'DESIGN_KEY', Path(tmp)/'missing'), \
+        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', {'OPENROUTER_API_KEY':'ambient'}, clear=True), \
                 patch.object(design.request, 'build_opener') as network, self.assertRaises(design.GateError):
             design.router('/chat/completions', {'model':self.primary})
         network.assert_not_called()
