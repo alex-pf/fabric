@@ -1,0 +1,6 @@
+{
+  "model": {"provider": "openrouter", "default": "nvidia/nemotron-3-ultra-550b-a55b:free"},
+  "fallback_providers": [
+    {"provider": "openrouter", "model": "google/gemma-4-31b-it:free"}
+  ]
+}

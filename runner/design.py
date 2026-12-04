@@ -1,0 +1,281 @@
+"""Ворота Design: только публичный контекст задачи, без инструментов агента."""
+import base64
+import io
+import os
+import zipfile
+from urllib.parse import urlsplit
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+from pathlib import Path
+import re
+from urllib import request, error
+from typing import NoReturn
+
+import handoff
+
+ROOT = Path(__file__).resolve().parent
+SKILL = ROOT / 'skills/detailed-design/SKILL.md'
+HEADINGS = ('Цель и границы', 'Критерии приёмки', 'Технические решения', 'План тестов',
+            'Риски, конфликты и вопросы')
+READY = 'Статус: готово'
+MAX_BYTES = 500_000  # Не обрезаем документы молча: неполный контекст закрывает ворота.
+
+
+class GateError(Exception):
+    """Безопасное для лога объяснение отказа."""
+
+
+class Waiting(GateError):
+    """Публичный вопрос уже сохранён; дальше работает штатный human_waits."""
+
+
+REPO = 'alex-pf/g1'
+BASE = '/repos/' + REPO
+WORKFLOW = '.github/workflows/fabric-design.yml'
+WAPI = BASE + '/actions/workflows/fabric-design.yml'
+
+
+class Pending(GateError):
+    """Workflow принят; продолжить на следующем тике."""
+
+
+def remote_result(api, num, version, sha):
+    title = f'Design #{num} {version}'
+    page = 1
+    while True:
+        data = api('GET', f'{WAPI}/runs?branch=main&event=workflow_dispatch&head_sha={sha}&per_page=100&page={page}')
+        for run in data['workflow_runs']:
+            if run['display_title'] == title:
+                return run_result(api, run, num, version, sha)
+        if page * 100 >= data['total_count']:
+            break
+        if page >= 10 or not data['workflow_runs']:
+            raise GateError('неполный список запусков')
+        page += 1
+    api('POST', WAPI + '/dispatches', {'ref': 'main', 'inputs': {'issue': num, 'version': version}})
+    raise Pending('workflow запрошен')
+
+
+def receipt(data, expected):
+    if (any(type(data.get(k)) is not type(v) or data[k] != v for k, v in expected.items())
+            or data.get('byok') is not False or not zero(data.get('cost'))
+            or data.get('model') not in routes() or not re.fullmatch(r'gen-[\w-]+', data.get('generation', ''))
+            or not isinstance(data.get('doc'), str) or len(data['doc']) > 60_000):
+        raise GateError('не подтверждены версия, маршрут или нулевая стоимость')
+    return data['model'], data['generation'], data['doc']
+
+
+def archive(ident):
+    # Authorization только на api.github.com; blob URL подписан и не требует токена.
+    req = request.Request(f'https://api.github.com{BASE}/actions/artifacts/{ident}/zip',
+                          headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN']})
+    opener = request.build_opener(NoRedirect())
+    try:
+        with opener.open(req, timeout=30):
+            raise GateError('ожидалась ссылка на архив GitHub')
+    except error.HTTPError as exc:
+        link = exc.headers.get('Location', '')
+        exc.close()
+        if exc.code != 302 or urlsplit(link).scheme != 'https':
+            raise GateError('GitHub не выдал архив') from None
+    with opener.open(link, timeout=30) as resp:
+        return resp.read(MAX_BYTES + 1)
+
+
+def run_result(api, run, num, version, sha):
+    if not (run['repository']['full_name'] == run['head_repository']['full_name'] == REPO
+            and run['head_branch'] == 'main' and run['head_sha'] == sha and run['path'] == WORKFLOW
+            and run['event'] == 'workflow_dispatch' and run['display_title'] == f'Design #{num} {version}'):
+        raise GateError('неподходящий источник результата')
+    if run['status'] != 'completed':
+        raise Pending('workflow ещё не завершён')
+    rid, attempt = run['id'], run['run_attempt']
+    if run['conclusion'] != 'success' or not all(type(n) is int and n > 0 for n in (rid, attempt)):
+        raise GateError('workflow неуспешен; проверьте Actions и повторите запуск')
+    name = f'design-{rid}-{attempt}'
+    batch = api('GET', f'{BASE}/actions/runs/{rid}/artifacts?name={name}')
+    if batch['total_count'] != 1 or len(batch['artifacts']) != 1:
+        raise GateError('нет единственного артефакта запуска')
+    art, = batch['artifacts']
+    if (art['name'] != name or art['expired'] is not False or not 0 < art['size_in_bytes'] <= MAX_BYTES
+            or type(art['id']) is not int):
+        raise GateError('неподходящий артефакт')
+    raw = archive(art['id'])
+    if len(raw) > MAX_BYTES or art['digest'] != 'sha256:' + hashlib.sha256(raw).hexdigest():
+        raise GateError('архив не совпадает с digest GitHub')
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        if z.namelist() != ['result.json'] or z.infolist()[0].file_size > MAX_BYTES:
+            raise GateError('неожиданное содержимое архива')
+        result = json.loads(z.read('result.json'))
+    return receipt(result, dict(repo=REPO, issue=num, sha=sha, version=version, run_id=rid, attempt=attempt))
+
+
+def publish(api, base, num, body):
+    ident = api('POST', f'{base}/issues/{num}/comments', {'body': body})['id']
+    actual = api('GET', f'{base}/issues/comments/{ident}')
+    url = f'https://github.com/{base.removeprefix("/repos/")}/issues/{num}#issuecomment-{ident}'
+    if not (actual['body'] == body and actual['user']['login'] == 'pfbot13' and actual['html_url'] == url):
+        raise GateError('GitHub не подтвердил опубликованный комментарий')
+    return actual
+
+
+def question(api, base, num, text) -> NoReturn:
+    body = (f'{handoff.MARK}\nDesign: {text}\n\nОтветьте в issue или в этом DM-треде. '
+            'Для ответа в DM укажите отдельной строкой «Для дизайна: <публичное решение>». '
+            'Только эта строка попадёт в issue; остальная переписка останется приватной.')
+    publish(api, base, num, body)
+    raise Waiting('требуется ответ владельца')
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def acceptance(body):
+    # Старые US G1 задают приёмку нумерованными тест-кейсами без отдельного раздела AC.
+    lines = body.splitlines()
+    for label in (r'критерии при[её]мки|acceptance criteria', r'тест-кейсы для при[её]мки(?: раунда)?'):
+        heading = re.compile(rf'^[#*\s]*(?:{label})[\s*:]*$', re.I)
+        for i, line in enumerate(lines):
+            if not heading.fullmatch(line):
+                continue
+            criteria = []
+            for row in lines[i+1:]:
+                if match := re.match(r'^\s*(?:\d+[.)]|[-*])\s+(.+)$', row):
+                    criteria.append(match[1])
+                elif row.strip() and not row.startswith((' ', '\t')):
+                    break
+            if criteria:
+                return {f'AC{n}': c for n, c in enumerate(criteria, start=1)}
+    return {}
+
+
+def validate(text, criteria):
+    if not isinstance(text, str) or not text.endswith('\n' + READY) or len(text) > 60_000 or '<!--' in text:
+        raise GateError('неполный или блокирующий дизайн')
+    parts = re.split(r'^## (.+)$', text.removesuffix(READY), flags=re.M)
+    if tuple(parts[1::2]) != HEADINGS or not all(s.strip() for s in parts[2::2]):
+        raise GateError('не выполнен формат чек-листа')
+    rows = re.findall(r'^(AC\d+):[ \t]*[^→\n]+→[^→\n]+→[^→\n]+$', parts[4], re.M)
+    if sorted(rows) != sorted(criteria) or not rows:
+        raise GateError('не все критерии покрыты решениями и тестами')
+
+
+CONFIG = ROOT / 'design-profile/config.yaml'
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def zero(value):
+    try:
+        return not isinstance(value, bool) and Decimal(str(value)).is_zero()
+    except InvalidOperation:
+        return False
+
+
+def routes():
+    # Репозиторный JSON — подмножество YAML и родной формат ключей hermes fallback.
+    cfg = json.loads(CONFIG.read_text())
+    primary = cfg['model']
+    chain = [dict(provider=primary['provider'], model=primary['default']), *cfg['fallback_providers']]
+    if (set(cfg) != {'model','fallback_providers'} or set(primary) != {'provider','default'}
+            or not all(set(row) == {'provider','model'} and row['provider'] == 'openrouter'
+                       and re.fullmatch(r'[a-z0-9._-]+/[a-z0-9._-]+:free', row['model']) for row in chain)):
+        raise GateError('недопустимая конфигурация бесплатной цепочки')
+    return [row['model'] for row in chain]
+
+
+CLARIFICATION = '<!-- fabric:design-clarification '
+
+
+def verify_workflow(api, sha):
+    template = (ROOT / 'templates/g1/fabric-design.yml').read_bytes()
+    entry = api('GET', f'{BASE}/contents/{WORKFLOW}?ref={sha}')
+    if entry['type'] == 'file' and entry['encoding'] == 'base64':
+        actual = base64.b64decode(entry['content'])
+        pattern = re.escape(template).replace(b'FABRIC_COMMIT_SHA', b'[a-f0-9]{40}')
+        if re.fullmatch(pattern, actual):
+            return
+    raise GateError('workflow G1 не совпадает с шаблоном или SHA Fabric не закреплён')
+
+
+def main_sha(api):
+    info = api('GET', BASE)
+    if info['visibility'] != 'public' or info['default_branch'] != 'main':
+        raise GateError('ожидался публичный G1 с основной веткой main')
+    sha = api('GET', BASE + '/git/ref/heads/main')['object']['sha']
+    if not re.fullmatch('[0-9a-f]{40}', sha):
+        raise GateError('неизвестный SHA main')
+    return sha
+
+
+def collect(api, num, sha, *, load=False):
+    repo, base, key = REPO, BASE, f'{REPO}#{num}'
+    issue = api('GET', f'{base}/issues/{num}')
+    if issue['state'] != 'open' or 'pull_request' in issue:
+        raise GateError('ожидалась открытая issue')
+    criteria = acceptance(issue['body'] or '')
+    comments = handoff.history(api, key)
+    tree = api('GET', f'{base}/git/trees/{sha}?recursive=1')
+    if tree['truncated'] is not False:
+        raise GateError('неполное дерево продукта')
+    files = {f['path']: f for f in tree['tree'] if f.get('mode') in ('100644', '100755') and
+             (f['path'].startswith('docs/') and f['path'].endswith(('.md', '.txt', '.rst')) or
+              f['path'].startswith(('lib/', 'src/')) and f['path'].endswith(('.dart', '.py', '.js', '.ts', '.tsx')))}
+    if sum(f['size'] for f in files.values()) > MAX_BYTES:
+        raise GateError('источники превышают лимит; уточните выбор документов')
+    skill = SKILL.read_text()
+    context = {'задача': key, 'заголовок': issue['title'], 'постановка': issue['body'], 'критерии': criteria,
+               'обсуждение': [c['body'] for c in comments if c['user']['login'] == repo.split('/')[0]
+                             or c['user']['login'] == 'pfbot13' and c['body'].startswith((CLARIFICATION, handoff.MARK + '\nDesign: '))],
+               'источники': {p: f['sha'] for p, f in files.items()}}
+    version = digest(['hosted-design-v2', sha, skill, context])
+    if load:
+        sources = {}
+        for p, f in files.items():
+            blob = api('GET', f"{base}/git/blobs/{f['sha']}")
+            if blob['encoding'] != 'base64':
+                raise GateError('неизвестная кодировка источника')
+            sources[p] = base64.b64decode(blob['content']).decode()
+        context['источники'] = sources
+        if len(json.dumps(context, ensure_ascii=False).encode()) > MAX_BYTES:
+            raise GateError('постановка и источники превышают лимит')
+    return version, context, comments
+
+
+def ensure(api, item, wait=None):
+    key = handoff.issue_key(item)
+    repo, num = key.split('#')
+    if repo != REPO or item['content']['repository'].get('visibility') != 'PUBLIC' or not re.fullmatch('[1-9][0-9]*', num):
+        raise GateError('Design доступен только для публичных задач G1')
+    base, sha = BASE, main_sha(api)
+    verify_workflow(api, sha)
+    version, ctx, comments = collect(api, num, sha)
+    criteria = ctx['критерии']
+    if not criteria:
+        question(api, base, num, 'Добавьте в тело issue список под заголовком «Критерии приёмки» и подтвердите готовность.')
+    wait = wait or {}
+    answer = wait.get('answer') or {}
+    if wait.get('problem', '').startswith('Design: ') and answer.get('source') == 'Mattermost':
+        mark = f"{CLARIFICATION}{wait['id']} -->\n"
+        if not any(c['user']['login'] == 'pfbot13' and c['body'].startswith(mark) for c in comments):
+            public = re.search(r'^Для дизайна:[ \t]*(\S[^\n]*)$', answer['text'], flags=re.M)
+            if not public:
+                question(api, base, num, 'Уточните публичную часть ответа: ' + wait['problem'].splitlines()[0][8:])
+            comments.append(publish(api, base, num, mark + public[1].strip()))
+            version, ctx, comments = collect(api, num, sha)
+    model, generation, doc = remote_result(api, num, version, sha)
+    if main_sha(api) != sha or collect(api, num, sha)[0] != version:
+        raise GateError('контекст изменился; нужен новый Design')
+    if match := re.search(r'(?:^|\n)Вопрос: ([^\n]{1,2000})$', doc):
+        question(api, base, num, match[1])
+    validate(doc, criteria)
+    body = (f'<!-- fabric:design:v2 {version} -->\n**Design** · OpenRouter `{model}` · `{generation}` · '
+            f'`usage.cost = 0 USD`\n\n{doc}')
+    for c in reversed(comments):
+        if (c['body'] == body and c['user']['login'] == 'pfbot13' and
+                c['html_url'] == f'https://github.com/{repo}/issues/{num}#issuecomment-{c["id"]}'):
+            return c['html_url']
+    return publish(api, base, num, body)['html_url']
