@@ -3,7 +3,7 @@
 
 Логика по колонкам доски G1:
 - Todo        → один прогон продуктового цикла через hermes chat -q
-                (после отдельного бесплатного Design → Implementation → Quality Gates → Self-Review;
+                (после отдельного Design → Implementation → Quality Gates → Self-Review;
                 перед кодингом watchdog сохраняет подтверждённый дизайн комментарием в issue,
                 карточку двигает в Need Review).
 - In Progress → при свободном локе карточка считается прерванной (429, таймаут,
@@ -337,14 +337,16 @@ def run_cycle(project_id: str, item: dict, state: dict) -> None:
         return
     key = handoff.issue_key(item)
     wait = state.get('human_waits', {}).get(key, {})
+    sha = None
     try:
-        design_url = design.ensure(api, item, wait)
+        sha = design.main_sha(api)
+        design_url = design.ensure(api, item, wait, sha=sha)
         if not any(it['id'] == item['id'] and status_of(it) == status_of(item) for it in fetch_items(project_id)):
             print(f'{key}: карточка перемещена во время Design — implementation не стартует')
             return
     except design.Pending:
         # Опрос без QUOTA_BACKOFF; короткая пауза оставляет очереди другие карточки.
-        state.setdefault('design_retry', {})[key] = (utcnow() + timedelta(minutes=4)).isoformat()
+        state.setdefault('design_retry', {})[key] = dict(sha=sha, until=(utcnow() + timedelta(minutes=4)).isoformat())
         return
     except design.Waiting:
         if status_of(item) == 'Todo' and any(it['id'] == item['id'] and status_of(it) == 'Todo'
@@ -353,7 +355,7 @@ def run_cycle(project_id: str, item: dict, state: dict) -> None:
         return
     except Exception as exc:
         # Не расходуем ответ Alex и не блокируем очередь из-за одной карточки.
-        state.setdefault('design_retry', {})[key] = (utcnow() + timedelta(minutes=QUOTA_BACKOFF_MIN)).isoformat()
+        state.setdefault('design_retry', {})[key] = dict(sha=sha, until=(utcnow() + timedelta(minutes=QUOTA_BACKOFF_MIN)).isoformat())
         print(f"{key}: Design закрыт ({type(exc).__name__}: {exc if isinstance(exc, design.GateError) else 'ошибка транспорта/данных'}); повтор после паузы", file=sys.stderr)
         return
     state.get('design_retry', {}).pop(key, None)
@@ -463,8 +465,16 @@ def main() -> int:
     requeue_interrupted(project_id, items, state)
 
     retry = state.setdefault('design_retry', {})
+    current_sha = None
+    if any(isinstance(r, dict) and r.get('sha') for r in retry.values()):
+        try:
+            current_sha = design.main_sha(api)
+        except Exception:
+            pass  # Не снимаем паузу без подтверждения нового SHA.
     for key in list(retry):
-        if utcnow() >= datetime.fromisoformat(retry[key]):
+        row = retry[key]
+        if (not isinstance(row, dict) or utcnow() >= datetime.fromisoformat(row['until'])
+                or current_sha and row['sha'] and current_sha != row['sha']):
             del retry[key]
     todo = [it for it in ready + todo if handoff.issue_key(it) not in retry]
     if todo and quota_active(state):
