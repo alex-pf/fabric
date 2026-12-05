@@ -2,6 +2,8 @@
 
 Диспетчер доски продукта запускает Design, а затем Implementation → Quality Gates → Self-Review. Решения — [ADR-0002](../docs/decisions/0002-runner-infrastructure.md).
 
+Перед подключением проекта: [проверка прав GitHub и приватный канал Mattermost](../docs/onboarding-access.md).
+
 ## Архитектура
 
 - **Образ**: `nousresearch/hermes-agent` (официальный, stateless). Мы не собираем свой.
