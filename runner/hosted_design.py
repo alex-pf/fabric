@@ -5,11 +5,36 @@ from pathlib import Path
 import re
 import sys
 import time
-from urllib import request
+from urllib import error, request
 
 from design import (REPO, HEADINGS, READY, GateError, NoRedirect, SKILL, collect,
                     MAX_BYTES, MAX_COMPLETION, dispatch_record, main_sha, model_name, receipt)
 import handoff
+
+
+API_CODES = frozenset('invalid_api_key insufficient_quota billing_hard_limit_reached billing_not_active '
+                      'model_not_found permission_denied insufficient_permissions rate_limit_exceeded '
+                      'unsupported_parameter unsupported_value invalid_request_error context_length_exceeded '
+                      'invalid_value organization_deactivated account_deactivated'.split())
+
+
+def openai_json(opener, req, stage, timeout):
+    try:
+        with opener.open(req, timeout=timeout) as response:
+            raw = response.read(MAX_BYTES + 1)
+    except error.HTTPError as exc:
+        status, code = exc.code, 'unknown'
+        with exc:
+            try:
+                candidate = json.loads(exc.read(8193))['error']['code']
+                if isinstance(candidate, str) and candidate in API_CODES:
+                    code = candidate
+            except (ValueError, KeyError, TypeError, RecursionError, OSError):
+                pass
+        raise GateError(f'OpenAI {stage}: HTTP {status} code={code}') from None
+    if len(raw) > MAX_BYTES:
+        raise GateError('слишком большой ответ')
+    return json.loads(raw)
 
 
 def generate(skill, context):
@@ -25,13 +50,16 @@ def generate(skill, context):
         raise GateError('слишком большой контекст')
     payload = dict(model=model_name(), max_completion_tokens=MAX_COMPLETION, store=False, stream=False,
                    messages=[dict(role='developer', content=prompt), dict(role='user', content=source)])
+    opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+    model = payload['model']
+    check = request.Request('https://api.openai.com/v1/models/' + model, headers={'Authorization': 'Bearer '+key})
+    visible = openai_json(opener, check, 'models', 30)
+    if not isinstance(visible, dict) or visible.get('object') != 'model' or visible.get('id') != model:
+        raise GateError('OpenAI models: ответ не подтвердил запрошенную модель')
+    print('OpenAI models: видимость модели подтверждена', flush=True)
     req = request.Request('https://api.openai.com/v1/chat/completions', data=json.dumps(payload).encode(),
                           headers={'Content-Type':'application/json', 'Authorization':'Bearer '+key})
-    with request.build_opener(request.ProxyHandler({}), NoRedirect()).open(req, timeout=180) as resp:
-        raw = resp.read(MAX_BYTES+1)
-    if len(raw) > MAX_BYTES:
-        raise GateError('слишком большой ответ')
-    reply = json.loads(raw)
+    reply = openai_json(opener, req, 'completion', 180)
     choice, = reply['choices']
     if choice['finish_reason'] != 'stop' or choice['message'].get('refusal'):
         raise GateError('модель не закончила дизайн')
