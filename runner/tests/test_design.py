@@ -33,14 +33,40 @@ class Paid(unittest.TestCase):
     def generate(self, env=None, failure=None):
         with patch.dict('os.environ', {'OPENAI_KEY_FOR_DEVELOPER':'fixture'} if env is None else env, clear=True), patch.object(design.request, 'build_opener') as build:
             self.open = build.return_value.open
-            self.open.side_effect = failure
-            self.open.return_value = BytesIO(json.dumps(self.reply).encode())
+            self.open.side_effect = failure or [self.visible(), BytesIO(json.dumps(self.reply).encode())]
             return design.infer(({'attempt':1}, {'issue':'task'}))
+
+    @staticmethod
+    def visible():
+        return BytesIO(b'{"id":"gpt-6.2-sol","object":"model"}')
+
+    def test_denial_is_safe_and_final(self):
+        from email.message import Message
+        from urllib.error import HTTPError
+        for stage, status, body, safe in [
+                ('models', 404, b'{"error":{"code":"model_not_found","message":"private"}}', 'model_not_found'),
+                ('models', 403, b'{"error":{"code":"private"}}', 'unknown'),
+                ('models', 502, b'private', 'unknown'),
+                ('completion', 429, b'{"error":{"code":"insufficient_quota"}}', 'insufficient_quota')]:
+            responses: list = [] if stage == 'models' else [self.visible()]
+            responses.append(HTTPError('private', status, 'private', Message(), BytesIO(body)))
+            with self.subTest(stage=stage,status=status), self.assertRaises(design.GateError) as err:
+                self.generate(failure=responses)
+            self.assertEqual(str(err.exception), f'OpenAI {stage}: HTTP {status} code={safe}')
+            self.assertEqual(self.open.call_count, len(responses))
+
+    def test_missing_model_identity_blocks_post(self):
+        with self.assertRaises(design.GateError):
+            self.generate(failure=[BytesIO(b'{"object":"model","id":"other"}')])
+        self.open.assert_called_once()
 
     def test_single_bounded_direct_request_and_actual_usage(self):
         result = self.generate()
-        self.open.assert_called_once()
-        req = self.open.call_args.args[0]
+        first, second = self.open.call_args_list
+        pre = first.args[0]
+        self.assertEqual((pre.get_method(), pre.full_url), ('GET','https://api.openai.com/v1/models/gpt-6.2-sol'))
+        self.assertEqual(pre.get_header('Authorization'), 'Bearer fixture')
+        req = second.args[0]
         self.assertEqual(req.full_url, 'https://api.openai.com/v1/chat/completions')
         self.assertEqual(req.get_header('Authorization'), 'Bearer fixture')
         payload = json.loads(req.data)
