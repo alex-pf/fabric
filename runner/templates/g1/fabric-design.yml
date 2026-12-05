@@ -38,7 +38,7 @@ jobs:
         run: python3 -Es runner/hosted_design.py prepare
       - name: Generate text without tools
         env:
-          OPENROUTER_KEY_FOR_DEVELOPER: ${{ secrets.OPENROUTER_KEY_FOR_DEVELOPER }}
+          OPENAI_KEY_FOR_DEVELOPER: ${{ secrets.OPENAI_KEY_FOR_DEVELOPER }}
         run: python3 -Es runner/hosted_design.py infer
       - name: Publish receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

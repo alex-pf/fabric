@@ -4,7 +4,7 @@ import io
 import os
 import zipfile
 from urllib.parse import urlsplit
-from decimal import Decimal, InvalidOperation
+
 import hashlib
 import json
 from pathlib import Path
@@ -40,30 +40,50 @@ class Pending(GateError):
     """Workflow принят; продолжить на следующем тике."""
 
 
-def remote_result(api, num, version, sha):
-    title = f'Design #{num} {version}'
-    page = 1
-    while True:
-        data = api('GET', f'{WAPI}/runs?branch=main&event=workflow_dispatch&head_sha={sha}&per_page=100&page={page}')
-        for run in data['workflow_runs']:
-            if run['display_title'] == title:
-                return run_result(api, run, num, version, sha)
-        if page * 100 >= data['total_count']:
-            break
-        if page >= 10 or not data['workflow_runs']:
-            raise GateError('неполный список запусков')
-        page += 1
-    api('POST', WAPI + '/dispatches', {'ref': 'main', 'inputs': {'issue': num, 'version': version}})
+def reservation(version):
+    return f'<!-- fabric:design-dispatch {version} -->'
+
+
+def dispatch_record(comments, version):
+    bodies = [c['body'] for c in comments if c['user']['login'] == 'pfbot13']
+    reserved = bodies.count(reservation(version))
+    grants = [int(m[1]) for body in bodies if (m := re.fullmatch(rf'<!-- fabric:design-run {version} ([1-9][0-9]*) -->', body))]
+    if reserved > 1 or len(grants) > reserved:
+        raise GateError('неоднозначная запись dispatch')
+    return bool(reserved), grants[0] if grants else None
+
+
+def remote_result(api, num, version, sha, comments):
+    reserved, rid = dispatch_record(comments, version)
+    if rid is not None:
+        run = api('GET', f'{BASE}/actions/runs/{rid}')
+        if run['id'] != rid:
+            raise GateError('не совпадает ID запуска')
+        return run_result(api, run, num, version, sha)
+    if reserved:
+        raise GateError('dispatch уже зарезервирован, повтор запрещён')
+    publish(api, BASE, num, reservation(version))
+    result = api('POST', WAPI + '/dispatches', {'ref': 'main', 'return_run_details': True,
+                                                'inputs': {'issue': num, 'version': version}})
+    rid = result.get('workflow_run_id')
+    if type(rid) is not int or rid <= 0:
+        raise GateError('GitHub не подтвердил ID запуска')
+    publish(api, BASE, num, f'<!-- fabric:design-run {version} {rid} -->')
     raise Pending('workflow запрошен')
 
 
 def receipt(data, expected):
     if (any(type(data.get(k)) is not type(v) or data[k] != v for k, v in expected.items())
-            or data.get('byok') is not False or not zero(data.get('cost'))
-            or data.get('model') not in routes() or not re.fullmatch(r'gen-[\w-]+', data.get('generation', ''))
-            or not isinstance(data.get('doc'), str) or len(data['doc']) > 60_000):
-        raise GateError('не подтверждены версия, маршрут или нулевая стоимость')
-    return data['model'], data['generation'], data['doc']
+            or data.get('provider') != 'openai' or data.get('model') != model_name()
+            or not isinstance(data.get('generation'), str) or not re.fullmatch(r'chatcmpl-[A-Za-z0-9_-]{1,200}', data['generation'])
+            or not isinstance(data.get('doc'), str) or not 0 < len(data['doc'].strip()) <= 60_000):
+        raise GateError('не подтверждены источник, модель или результат')
+    counts = data.get('usage')
+    keys = ('prompt_tokens', 'completion_tokens', 'total_tokens')
+    if (not isinstance(counts, dict) or not all(type(counts.get(k)) is int and counts[k] > 0 for k in keys)
+            or counts['completion_tokens'] > MAX_COMPLETION or counts['total_tokens'] != counts['prompt_tokens'] + counts['completion_tokens']):
+        raise GateError('некорректная квитанция токенов OpenAI')
+    return data['model'], data['generation'], {k: counts[k] for k in keys}, data['doc']
 
 
 def archive(ident):
@@ -91,8 +111,8 @@ def run_result(api, run, num, version, sha):
     if run['status'] != 'completed':
         raise Pending('workflow ещё не завершён')
     rid, attempt = run['id'], run['run_attempt']
-    if run['conclusion'] != 'success' or not all(type(n) is int and n > 0 for n in (rid, attempt)):
-        raise GateError('workflow неуспешен; проверьте Actions и повторите запуск')
+    if run['conclusion'] != 'success' or attempt != 1 or not all(type(n) is int and n > 0 for n in (rid, attempt)):
+        raise GateError('нет успешной первой попытки; повторное списание запрещено')
     name = f'design-{rid}-{attempt}'
     batch = api('GET', f'{BASE}/actions/runs/{rid}/artifacts?name={name}')
     if batch['total_count'] != 1 or len(batch['artifacts']) != 1:
@@ -168,23 +188,14 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def zero(value):
-    try:
-        return not isinstance(value, bool) and Decimal(str(value)).is_zero()
-    except InvalidOperation:
-        return False
+MAX_COMPLETION = 8192
 
 
-def routes():
-    # Репозиторный JSON — подмножество YAML и родной формат ключей hermes fallback.
+def model_name():
     cfg = json.loads(CONFIG.read_text())
-    primary = cfg['model']
-    chain = [dict(provider=primary['provider'], model=primary['default']), *cfg['fallback_providers']]
-    if (set(cfg) != {'model','fallback_providers'} or set(primary) != {'provider','default'}
-            or not all(set(row) == {'provider','model'} and row['provider'] == 'openrouter'
-                       and re.fullmatch(r'[a-z0-9._-]+/[a-z0-9._-]+:free', row['model']) for row in chain)):
-        raise GateError('недопустимая конфигурация бесплатной цепочки')
-    return [row['model'] for row in chain]
+    if cfg != {'provider': 'openai', 'model': 'gpt-6.2-sol'}:
+        raise GateError('недопустимый профиль Design')
+    return cfg['model']
 
 
 CLARIFICATION = '<!-- fabric:design-clarification '
@@ -231,7 +242,7 @@ def collect(api, num, sha, *, load=False):
                'обсуждение': [c['body'] for c in comments if c['user']['login'] == repo.split('/')[0]
                              or c['user']['login'] == 'pfbot13' and c['body'].startswith((CLARIFICATION, handoff.MARK + '\nDesign: '))],
                'источники': {p: f['sha'] for p, f in files.items()}}
-    version = digest(['hosted-design-v2', sha, skill, context])
+    version = digest(['hosted-openai-design-v3', model_name(), sha, skill, context])
     if load:
         sources = {}
         for p, f in files.items():
@@ -245,12 +256,12 @@ def collect(api, num, sha, *, load=False):
     return version, context, comments
 
 
-def ensure(api, item, wait=None):
+def ensure(api, item, wait=None, *, sha=None):
     key = handoff.issue_key(item)
     repo, num = key.split('#')
     if repo != REPO or item['content']['repository'].get('visibility') != 'PUBLIC' or not re.fullmatch('[1-9][0-9]*', num):
         raise GateError('Design доступен только для публичных задач G1')
-    base, sha = BASE, main_sha(api)
+    base, sha = BASE, sha or main_sha(api)
     verify_workflow(api, sha)
     version, ctx, comments = collect(api, num, sha)
     criteria = ctx['критерии']
@@ -266,14 +277,14 @@ def ensure(api, item, wait=None):
                 question(api, base, num, 'Уточните публичную часть ответа: ' + wait['problem'].splitlines()[0][8:])
             comments.append(publish(api, base, num, mark + public[1].strip()))
             version, ctx, comments = collect(api, num, sha)
-    model, generation, doc = remote_result(api, num, version, sha)
+    model, generation, usage, doc = remote_result(api, num, version, sha, comments)
     if main_sha(api) != sha or collect(api, num, sha)[0] != version:
         raise GateError('контекст изменился; нужен новый Design')
     if match := re.search(r'(?:^|\n)Вопрос: ([^\n]{1,2000})$', doc):
         question(api, base, num, match[1])
     validate(doc, criteria)
-    body = (f'<!-- fabric:design:v2 {version} -->\n**Design** · OpenRouter `{model}` · `{generation}` · '
-            f'`usage.cost = 0 USD`\n\n{doc}')
+    body = (f'<!-- fabric:design:v3 {version} -->\n**Design** · OpenAI API `{model}` · `{generation}` · '
+            f"токены (вход/выход/всего): {usage['prompt_tokens']}/{usage['completion_tokens']}/{usage['total_tokens']}\n\n{doc}")
     for c in reversed(comments):
         if (c['body'] == body and c['user']['login'] == 'pfbot13' and
                 c['html_url'] == f'https://github.com/{repo}/issues/{num}#issuecomment-{c["id"]}'):

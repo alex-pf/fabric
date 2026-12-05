@@ -74,15 +74,15 @@ urllib.request.urlopen(req).read()
             return {'visibility':'public','default_branch':'main'}
         if path == '/repos/alex-pf/g1/git/ref/heads/main':
             return {'object':{'sha':self.sha}}
-        if '/actions/workflows/fabric-design.yml/runs?' in path:
-            return {'workflow_runs':[v['run'] for v in reversed(list(self.results.values()))], 'total_count':len(self.results)}
+        if path.rsplit('/',1)[0].endswith('/actions/runs'):
+            return self.results[int(path.rsplit('/',1)[1])]['run']
         if path.endswith('/dispatches'):
             version = body['inputs']['version']
             rid = len(self.results)+1
             self.results[rid] = {'run':dict(repository={'full_name':'alex-pf/g1'}, head_repository={'full_name':'alex-pf/g1'},
                 head_branch='main',head_sha=self.sha,path='.github/workflows/fabric-design.yml',event='workflow_dispatch',
                 display_title=f'Design #42 {version}',status='completed',conclusion='success',id=rid,run_attempt=1), 'version':version}
-            return {}
+            return {'workflow_run_id':rid}
         if '/artifacts?name=' in path:
             rid = int(path.split('/runs/')[1].split('/')[0]); raw = self.results[rid]['raw']
             return {'total_count':1,'artifacts':[dict(name=f'design-{rid}-1',expired=False,id=rid,size_in_bytes=len(raw),
@@ -95,7 +95,8 @@ urllib.request.urlopen(req).read()
                 self.issue_body += '\n- Новый критерий'
             if self.withdraw_during_design:
                 self.status = 'Backlog'
-            return ['google/gemma-4-31b-it:free', 'gen-fixture', self.document()]
+            return dict(provider='openai', model='gpt-6.2-sol', generation='chatcmpl-fixture',
+                        usage=dict(prompt_tokens=5, completion_tokens=2, total_tokens=7), doc=self.document())
         if path == '/repos/alex-pf/g1/issues/42':
             return {'title': 'Task', 'body': self.issue_body, 'state':'open'}
         if path == '/repos/alex-pf/g1/git/trees/'+self.sha+'?recursive=1':
@@ -230,8 +231,9 @@ raise SystemExit(w.main())'''
         self.assertIn('Детальное проектирование', skill)
         self.assertIn('UX spec', str(ctx))
         self.assertIn('Результат виден', str(ctx))
-        self.assertIn('gen-fixture', self.comments[0]['body'])
-        self.assertIn(self.comments[0]['html_url'], self.prompts[0][0][-1])
+        design_comment, = [c for c in self.comments if 'chatcmpl-fixture' in c['body']]
+        self.assertIn('5/2/7', design_comment['body'])
+        self.assertIn(design_comment['html_url'], self.prompts[0][0][-1])
         self.tick()
         self.posts['answer'] = dict(id='answer', user_id='alex-id', channel_id='direct', root_id='root0', message='Приватный выбор')
         self.tick()
@@ -250,8 +252,24 @@ raise SystemExit(w.main())'''
     def test_missing_criterion_in_matrix_closes_gate(self):
         self.issue_body += '\n- Счётчик доступен с клавиатуры'
         self.tick()
+        self.assertEqual(len(self.design_inputs), 1)
         self.assertEqual(self.prompts, [])
-        self.assertEqual(self.comments, [])
+        self.assertFalse(any('**Design**' in c['body'] for c in self.comments))
+
+    def test_new_sha_wakes_card_without_repaying_old_context(self):
+        state = self.root/'state.json'
+        state.write_text(json.dumps({'design_retry': {'alex-pf/g1#42':
+            {'sha':self.sha, 'until':'2099-01-01T00:00:00+00:00'}}}))
+        self.tick()
+        self.assertEqual(self.design_inputs, [])
+        self.sha = 'c'*40
+        self.tick()
+        self.assertEqual(len(self.design_inputs), 1)
+
+    def test_legacy_backoff_does_not_hide_new_pin(self):
+        (self.root/'state.json').write_text(json.dumps({'design_retry': {'alex-pf/g1#42': '2099-01-01T00:00:00+00:00'}}))
+        self.tick()
+        self.assertEqual(len(self.design_inputs), 1)
 
     def test_private_repo_does_not_send_design_inputs(self):
         self.private = True
