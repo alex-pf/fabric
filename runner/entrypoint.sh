@@ -1,23 +1,15 @@
 #!/usr/bin/env bash
-# Точка входа контейнера fabric-runner.
-# 1. Копирует watchdog из репозитория (ro-маунт) в ~/.hermes/scripts/ (rw-том) —
-#    hermes cron --script принимает скрипты только из ~/.hermes/scripts/.
-# 2. Регистрирует script-only cron поллинга доски (идемпотентно: проверка по имени).
-# 3. Запускает gateway (cron-исполнитель живёт внутри него).
-
+# Checkout хоста может быть 0750/0640 и принадлежать factory, а не UID 10000.
+# Root читает закрытый checkout; установку в том данных выполняет hermes.
 set -euo pipefail
-
-DATA=/opt/data
-mkdir -p "$DATA/scripts"
-cp /opt/fabric/runner/watchdog.py "$DATA/scripts/watchdog.py"
-
-# Регистрация cron, только если job с таким именем ещё не существует.
-if ! hermes cron list 2>/dev/null | grep -q "fabric-board-watchdog"; then
-  hermes cron create "*/3 * * * *" \
-    --name "fabric-board-watchdog" \
-    --script watchdog.py \
-    --no-agent \
-    --deliver local || true
-fi
-
-exec hermes gateway run
+src=/opt/fabric/runner
+stage=/run/fabric-entrypoint
+install -d -m 755 "$stage"
+for asset in provision.sh register_watchdog.py watchdog.py handoff.py design.py \
+             design-profile/config.yaml skills/detailed-design/SKILL.md templates/g1/fabric-design.yml; do
+  install -D -m 644 "$src/$asset" "$stage/$asset"
+done
+# Миграция только известных объектов старой установки, без рекурсивного chown.
+python3 -IS "$src/legacy_ownership.py" /opt/data
+export HOME=/opt/data HERMES_HOME=/opt/data
+exec /command/s6-setuidgid hermes bash "$stage/provision.sh"

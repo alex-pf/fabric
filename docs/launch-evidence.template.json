@@ -1,0 +1,90 @@
+{
+  "mode": "pending",
+  "repo": "",
+  "board": "",
+  "channel": "",
+  "mm_team": "",
+  "customer": "",
+  "developer": "",
+  "flows": {
+    "chat": {
+      "issue": "",
+      "pr": "",
+      "intake": "",
+      "backlog": "",
+      "human_todo": "",
+      "returned": ""
+    },
+    "board": {
+      "issue": "",
+      "pr": "",
+      "intake": "",
+      "backlog": "",
+      "human_todo": "",
+      "returned": ""
+    }
+  },
+  "followup": [
+    {
+      "kind": "question",
+      "actor": "",
+      "thread": "",
+      "channel": "",
+      "issue": "",
+      "ref": "",
+      "at": ""
+    },
+    {
+      "kind": "answer",
+      "actor": "",
+      "thread": "",
+      "channel": "",
+      "issue": "",
+      "ref": "",
+      "at": ""
+    },
+    {
+      "kind": "ack",
+      "actor": "",
+      "thread": "",
+      "channel": "",
+      "issue": "",
+      "ref": "",
+      "at": ""
+    },
+    {
+      "kind": "resume",
+      "actor": "",
+      "thread": "",
+      "channel": "",
+      "issue": "",
+      "ref": "",
+      "at": ""
+    }
+  ],
+  "evidence": {
+    "customer_issue": "",
+    "developer_issue": "",
+    "developer_card": "",
+    "developer_branch": "",
+    "developer_pr": "",
+    "channel_membership": "",
+    "version_update": "",
+    "control_unchanged": "",
+    "handoff": ""
+  },
+  "approved": "",
+  "running": "",
+  "previous": "",
+  "skills": {
+    "control_repo": "",
+    "common": [],
+    "local": [],
+    "control_local": [],
+    "before": [],
+    "selected": [],
+    "control": [],
+    "returned": [],
+    "trace": ""
+  }
+}
