@@ -204,3 +204,26 @@ class Profile(unittest.TestCase):
         self.assertEqual(d.receipt(data, {}, KIMI)[0], 'kimi-k2-thinking')
         with self.assertRaises(d.GateError):
             d.receipt(data, {})  # профиль по умолчанию — OpenAI: чужая квитанция не принимается
+
+
+class Validate(unittest.TestCase):
+    """Формат чек-листа: делим по обязательным заголовкам, вложенные `##` — содержимое раздела."""
+
+    def doc(self, extra=''):
+        import design as d
+        body = {h: 'текст' for h in d.HEADINGS}
+        body['Критерии приёмки'] = 'AC1: критерий → решение → проверка'
+        body['Технические решения'] = 'решение' + extra
+        return '\n'.join(f'## {h}\n\n{t}\n' for h, t in body.items()) + '\n' + d.READY
+
+    def test_nested_level_two_heading_is_content(self):
+        import design as d
+        d.validate(self.doc('\n\n## Разработка через фабрику\n\nчерновик раздела README'), {'AC1': 'x'})
+
+    def test_missing_or_reordered_rejected(self):
+        import design as d
+        good = self.doc()
+        for bad in (good.replace('## План тестов', '## План'),
+                    good.replace('## Цель и границы', '## Технические решения', 1)):
+            with self.subTest(bad=bad[:30]), self.assertRaisesRegex(d.GateError, 'формат'):
+                d.validate(bad, {'AC1': 'x'})
