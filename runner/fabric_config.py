@@ -28,6 +28,9 @@ LIMIT_DEFAULTS = {
     'quota_backoff_minutes': 30,
 }
 LIMIT_MIN = {'fix_rounds': 0}  # остальные лимиты — строго положительные
+DESIGN_APIS = ('openai', 'anthropic-messages', 'openai-compatible')
+DESIGN_DEFAULT = {'api': 'openai', 'model': 'gpt-6.2-sol', 'base_url': '', 'max_completion_tokens': 8192}
+HTTPS = re.compile(r'https://[A-Za-z0-9.-]+(?::\d+)?(?:/[A-Za-z0-9._~/-]*)?')
 JOB_MARGIN_MINUTES = 15  # запас джобы сверх таймаута движка: setup, проверки, публикация
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})')
@@ -56,6 +59,7 @@ class Config:
     checks: tuple[str, ...]
     humans: tuple[str, ...]
     limits: dict
+    design: dict = dataclasses.field(default_factory=lambda: dict(DESIGN_DEFAULT))
 
     @property
     def job_timeout_minutes(self) -> int:
@@ -94,7 +98,7 @@ def _texts(value, where: str, *, allow_empty: bool, pattern: re.Pattern | None =
 
 def parse(data, engines_dir: Path = ENGINES) -> Config:
     top = _mapping(data, '.fabric.yaml', {'version', 'board', 'engine', 'stages', 'checks', 'humans'},
-                   {'setup', 'limits'})
+                   {'setup', 'limits', 'design'})
     if type(top['version']) is not int or top['version'] != 1:
         raise ConfigError('version: поддерживается только 1')
     eng = _mapping(top['engine'], 'engine', {'name', 'model'}, {'provider', 'reasoning'})
@@ -114,6 +118,20 @@ def parse(data, engines_dir: Path = ENGINES) -> Config:
         if type(value) is not int or value < low:
             raise ConfigError(f'limits.{key}: ожидалось целое ≥ {low}')
         limits[key] = value
+    design = dict(DESIGN_DEFAULT)
+    if 'design' in top:
+        raw = _mapping(top['design'], 'design', {'api', 'model'}, {'base_url', 'max_completion_tokens'})
+        if raw['api'] not in DESIGN_APIS:
+            raise ConfigError(f'design.api: доступны {", ".join(DESIGN_APIS)}')
+        design.update(api=raw['api'], model=_text(raw['model'], 'design.model'), base_url='')
+        if 'base_url' in raw:
+            design['base_url'] = _text(raw['base_url'], 'design.base_url', HTTPS).rstrip('/')
+        elif raw['api'] == 'openai-compatible':
+            raise ConfigError('design.base_url: обязателен для openai-compatible')
+        tokens = raw.get('max_completion_tokens', DESIGN_DEFAULT['max_completion_tokens'])
+        if type(tokens) is not int or not 1 <= tokens <= 32768:
+            raise ConfigError('design.max_completion_tokens: ожидалось целое от 1 до 32768')
+        design['max_completion_tokens'] = tokens
     return Config(
         version=1,
         board=_text(top['board'], 'board', BOARD),
@@ -123,6 +141,7 @@ def parse(data, engines_dir: Path = ENGINES) -> Config:
         checks=_texts(top['checks'], 'checks', allow_empty=False),
         humans=_texts(top['humans'], 'humans', allow_empty=False, pattern=LOGIN),
         limits=limits,
+        design=design,
     )
 
 

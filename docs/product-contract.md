@@ -22,6 +22,11 @@ checks:                         # ворота качества, по поряд
   - flutter analyze
   - flutter test
 humans: [alex-pf]               # чьи ответы принимаются на вопросы агента
+design:                         # необязательно: API этапа Design; без секции — OpenAI gpt-6.2-sol
+  api: anthropic-messages       # openai | anthropic-messages | openai-compatible
+  base_url: https://api.kimi.com/coding
+  model: kimi-k2-thinking
+  max_completion_tokens: 16384
 limits:                         # всё необязательно, ниже — значения по умолчанию
   timeout_minutes: 60
   fix_rounds: 2
@@ -42,6 +47,10 @@ limits:                         # всё необязательно, ниже �
 | `setup` | нет | Shell-команды подготовки тулчейна, выполняются одним bash-скриптом с `set -euo pipefail` в корне продукта. Ставить инструменты в `$FABRIC_TOOLS`: каталог кешируется между запусками по хешу команд, поэтому команды должны быть идемпотентны (`test -d … \|\| …`). |
 | `checks` | да | Команды ворот качества. Этап агента прогоняет их после работы агента; красные — раунд исправлений, затем вопрос человеку вместо PR. Это фильтр до PR, а не замена CI продукта: обязательные проверки ruleset на PR остаются главными воротами. |
 | `humans` | да | GitHub-логины людей. Только их ответ снимает паузу `needs-human`. |
+| `design.api` | нет | Адаптер API этапа Design: `openai` (по умолчанию), `anthropic-messages` (Anthropic и совместимые, например Kimi Code), `openai-compatible` (chat/completions, например OpenRouter). Один запрос без инструментов на версию контекста, квитанция с моделью, ID ответа и токенами — для всех адаптеров. |
+| `design.model` | с `design` | Модель Design. Квитанция с другой моделью отвергается. |
+| `design.base_url` | для `openai-compatible` | HTTPS-адрес API. Для `anthropic-messages` по умолчанию `https://api.anthropic.com`. |
+| `design.max_completion_tokens` | нет | Лимит ответа, 1–32768, по умолчанию 8192. У «думающих» моделей сюда входят и токены рассуждения. |
 | `limits.timeout_minutes` | нет | Таймаут одного прогона движка. Таймаут джобы — на 15 минут больше. |
 | `limits.fix_rounds` | нет | Сколько раз агент получает журнал красных `checks` на исправление (≥ 0). |
 | `limits.resume_cooldown_minutes` | нет | Минимальная пауза между возвратами прерванной карточки в Todo. |

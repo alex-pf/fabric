@@ -109,6 +109,13 @@ class Install(unittest.TestCase):
         self.assertEqual(run(gh)[0], 0)
         self.assertEqual(set(gh.written()), {'.github/workflows/fabric-dispatch.yml', '.github/workflows/fabric-agent.yml'})
 
+    def test_design_stage_gets_design_workflow_on_same_pin(self):
+        gh = FakeGitHub({'.fabric.yaml': 'stages: [design, develop]\n', 'AGENTS.md': 'x'})
+        self.assertEqual(run(gh)[0], 0)
+        text = gh.written()['.github/workflows/fabric-design.yml']
+        self.assertIn(f'ref: {SHA}', text)
+        self.assertIn('LLM_API_KEY', text)
+
     def test_check_mode(self):
         gh = FakeGitHub({'.fabric.yaml': 'x', 'AGENTS.md': 'x'})
         code, _ = run(gh, '--check')

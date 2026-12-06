@@ -148,6 +148,25 @@ class Rejections(Base):
             fc.load(self.root / 'missing.yaml', self.engines)
 
 
+class DesignSection(Base):
+    def test_default_and_custom(self):
+        self.assertEqual(self.parse(self.data).design, fc.DESIGN_DEFAULT)
+        self.data['design'] = {'api': 'anthropic-messages', 'model': 'kimi-k2-thinking',
+                               'base_url': 'https://api.kimi.com/coding/', 'max_completion_tokens': 16384}
+        self.assertEqual(self.parse(self.data).design['base_url'], 'https://api.kimi.com/coding')
+
+    def test_rejections(self):
+        for design, fragment in (({'api': 'x', 'model': 'm'}, 'design.api'),
+                                 ({'api': 'openai-compatible', 'model': 'm'}, 'design.base_url'),
+                                 ({'api': 'openai', 'model': 'm', 'base_url': 'http://insecure'}, 'design.base_url'),
+                                 ({'api': 'openai', 'model': 'm', 'max_completion_tokens': 0}, 'max_completion_tokens'),
+                                 ({'api': 'openai', 'model': 'm', 'key': 'secret'}, 'неизвестные ключи')):
+            with self.subTest(design=design):
+                data = copy.deepcopy(self.data)
+                data['design'] = design
+                self.assertRejected(data, fragment)
+
+
 class GithubOutput(Base):
     @staticmethod
     def outputs(text):

@@ -30,6 +30,11 @@ jobs:
           repository: alex-pf/fabric
           ref: FABRIC_COMMIT_SHA
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install pinned parser for .fabric.yaml
+        run: python3 -m pip install --require-hashes -r runner/requirements.txt
       - name: Rebuild public context from GitHub
         env:
           ISSUE: ${{ inputs.issue }}
@@ -39,6 +44,7 @@ jobs:
       - name: Generate text without tools
         env:
           OPENAI_KEY_FOR_DEVELOPER: ${{ secrets.OPENAI_KEY_FOR_DEVELOPER }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
         run: python3 -Es runner/hosted_design.py infer
       - name: Publish receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
