@@ -16,8 +16,6 @@ if [ -n "${LLM_API_KEY:-}" ]; then export "$key_var=$LLM_API_KEY"; fi
 if [ -n "${LLM_BASE_URL:-}" ]; then export "$url_var=$LLM_BASE_URL"; fi
 unset LLM_API_KEY LLM_BASE_URL
 
-export HERMES_HOME="${HERMES_HOME:-${RUNNER_TEMP:-/tmp}/fabric-hermes-home}"
-mkdir -p "$HERMES_HOME"
 # Агент получает предупреждение о завершении до жёсткого таймаута.
 budget=$(( FABRIC_TIMEOUT_SEC > 120 ? FABRIC_TIMEOUT_SEC - 60 : FABRIC_TIMEOUT_SEC ))
 args=(chat --query-file "$FABRIC_PROMPT_FILE" --oneshot --yolo --ignore-user-config
