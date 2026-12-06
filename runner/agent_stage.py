@@ -174,7 +174,7 @@ def build_prompt(repo: str, ctx: IssueContext, cfg, branch: str, resumed: bool, 
         'resume_note': ('Ветка уже содержит прошлую работу по задаче: продолжи её с текущего состояния '
                         '(`git log`, `git status`), не начинай с нуля и не меняй согласованный объём.'
                         if resumed else 'Ветка только что создана от свежего `main`.'),
-        'checks': '\n'.join(f'   - `{c}`' for c in cfg.checks),
+        'checks': ', '.join(f'`{c}`' for c in cfg.checks),
         'fix_round': fix, 'body': ctx.body[:LIMIT_TEXT], 'design_url': ctx.design_url or 'нет',
         'design': ctx.design[:LIMIT_TEXT] or 'Этап design для продукта не включён — опирайся на задачу.',
         'discussion': '\n\n'.join(ctx.discussion)[-LIMIT_TEXT:] or 'нет', 'human_answer': answer,
