@@ -44,6 +44,7 @@ if __name__ == '__main__' and os.geteuid() == 0:
 
 import handoff
 import design
+from board import ITEMS_QUERY, LINKED_PR_QUERY  # общий код доски с Actions-диспетчером (ADR-0004)
 
 DEVELOPER_HOME = "/opt/data/profiles/developer"
 MM_ENV = "/opt/data/factory/developer-mm.env"
@@ -75,42 +76,6 @@ def load_env_fallback(path: str = "/opt/data/.env") -> None:
 
 
 load_env_fallback()
-
-ITEMS_QUERY = """
-query($projectId: ID!, $after: String) {
-  node(id: $projectId) {
-    ... on ProjectV2 {
-      items(first: 50, after: $after) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          id
-          fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-          content {
-            ... on Issue { id number title url repository { name visibility owner { login } } }
-          }
-        }
-      }
-    }
-  }
-}
-"""
-
-# PR, ссылку на который нашёл issue (events CROSS_REFERENCE).
-LINKED_PR_QUERY = """
-query($issueId: ID!) {
-  node(id: $issueId) {
-    ... on Issue {
-      timelineItems(first: 20, itemTypes: [CROSS_REFERENCED_EVENT]) {
-        nodes {
-          ... on CrossReferencedEvent {
-            source { ... on PullRequest { number state url } }
-          }
-        }
-      }
-    }
-  }
-}
-"""
 
 FIELD_QUERY = """
 query($projectId: ID!) {
