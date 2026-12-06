@@ -45,3 +45,14 @@ Todo → [Design] → In Progress + запуск fabric-agent → Need Review �
 - **Сменить движок или модель** — PR в продукт с правкой `engine` в `.fabric.yaml` и, если нужно, секрета.
 - **Обновить версию fabric** — `install_product.py` с новым SHA открывает PR в продукт.
 - **Задача ушла не туда** — человек двигает карточку сам. Диспетчер не трогает Backlog, Need Review и Done.
+
+## Откат продукта на VPS-раннер
+
+Путь отката сохраняется, пока Actions-раннер не отработал на продукте устойчиво. Контейнер `fabric-runner` на VPS не удаляется.
+
+1. Остановить диспетчер в Actions: `gh workflow disable fabric-dispatch.yml -R <repo>`. Уже идущий запуск агента дождаться или отменить.
+2. Вернуть `BOARD_PROJECT_ID=<node-id доски>` в `/home/factory/.env` и `/home/factory/hermes-data/.env` (режим `0600`). Копии до переключения G1 лежат рядом: `*.bak-20261206-before-actions`.
+3. Пересоздать контейнер: `cd /home/factory/fabric && docker compose -f runner/docker-compose.yml up -d`. Проверить `docker exec fabric-runner printenv BOARD_PROJECT_ID`.
+4. Карточки в In Progress watchdog вернёт в Todo по своей логике (ADR-0003). Служебные комментарии Actions-раннера ему не мешают.
+
+Dry-run отката — пункт 1 и проверка решений VPS-раннера: `docker exec --user 10000:10000 -e WATCHDOG_DRY_RUN=1 fabric-runner …` ([руководство раннера](../runner/README.md)).
