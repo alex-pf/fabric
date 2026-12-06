@@ -135,13 +135,15 @@ class Adapters(unittest.TestCase):
             record = Path(tmp) / 'record'
             for cli in ('hermes', 'codex'):
                 (bin_dir / cli).write_text(
-                    f'#!/bin/bash\n[ "$1" = login ] && {{ cat > /dev/null; exit 0; }}\n'
-                    f'echo "args: $*" >> {record}; echo "kimi=${{KIMI_API_KEY:-}}" >> {record}\n')
+                    f'#!/bin/bash\nif [ "$1" = login ] || [ "$1" = auth ]; then echo "args: $*" >> {record}; '
+                    f'echo "stdin=$(cat)" >> {record}; exit 0; fi\n'
+                    f'echo "args: $*" >> {record}; echo "env-key=${{LLM_API_KEY:-}}" >> {record}\n')
                 (bin_dir / cli).chmod(0o755)
             prompt = Path(tmp) / 'p.md'
             prompt.write_text('hello')
             base = {'PATH': f'{bin_dir}:/usr/bin:/bin', 'FABRIC_PROMPT_FILE': str(prompt), 'FABRIC_WORKDIR': tmp,
                     'FABRIC_MODEL': 'kimi-k2', 'FABRIC_TIMEOUT_SEC': '30', 'LLM_API_KEY': 'sk-secret-xyz',
+                    'LLM_BASE_URL': 'https://api.kimi.com/coding',
                     'RUNNER_TEMP': tmp}
             for cli, extra in (('hermes', {'FABRIC_PROVIDER': 'kimi-coding'}), ('codex', {})):
                 with self.subTest(cli=cli):
@@ -150,12 +152,17 @@ class Adapters(unittest.TestCase):
                                           capture_output=True, text=True)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     lines = record.read_text().splitlines()
-                    args = next(line for line in lines if line.startswith('args:'))
-                    self.assertNotIn('sk-secret-xyz', args)
-                    self.assertIn('kimi-k2', args)
+                    for line in lines:
+                        if line.startswith('args:'):
+                            self.assertNotIn('sk-secret-xyz', line)
+                    self.assertIn('stdin=sk-secret-xyz', lines)   # ключ уходит в CLI только через stdin
+                    self.assertIn('env-key=', lines)              # и не остаётся в env агента
+                    run_args = [line for line in lines if line.startswith('args:') and 'kimi-k2' in line]
+                    self.assertEqual(len(run_args), 1)
                     if cli == 'hermes':
-                        self.assertIn('kimi=sk-secret-xyz', lines)
-                        self.assertIn('--provider kimi-coding', args)
+                        self.assertIn('auth add kimi-coding --type api-key', lines[0])
+                        self.assertIn('--provider kimi-coding', run_args[0])
+                        self.assertIn('--base-url https://api.kimi.com/coding', run_args[0])
 
 
 if __name__ == '__main__':

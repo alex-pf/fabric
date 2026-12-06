@@ -7,7 +7,7 @@ TOOLS="${RUNNER_TOOL_CACHE:-$HOME/.cache}/fabric-hermes"
 # HERMES_HOME по умолчанию (~/.hermes): установка и запуск должны видеть один и тот же каталог.
 BIN_DIR="$HOME/.local/bin"
 
-if [ -x "$BIN_DIR/hermes" ] && "$BIN_DIR/hermes" --version 2>/dev/null | grep -q "upstream ${HERMES_COMMIT:0:8}"; then
+if [ -x "$BIN_DIR/hermes" ] && "$BIN_DIR/hermes" --version 2>/dev/null | grep -q "${HERMES_COMMIT:0:8}"; then
   echo "hermes уже установлен: $("$BIN_DIR/hermes" --version | head -1)"
 else
   mkdir -p "$TOOLS"
