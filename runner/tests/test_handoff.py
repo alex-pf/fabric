@@ -66,6 +66,9 @@ urllib.request.urlopen(req).read()
         cli.chmod(0o700)
 
     def route(self, path, body, auth):
+        if path.startswith('/repos/alex-pf/g1/contents/.fabric.yaml?ref='):
+            import base64  # продукт без секции design — профиль Design по умолчанию (#56)
+            return dict(type='file', encoding='base64', content=base64.b64encode(b'stages: [design, develop]\n').decode())
         if path.startswith('/repos/alex-pf/g1/contents/.github/workflows/fabric-design.yml?ref='):
             import base64
             wf = (RUNNER/'templates/g1/fabric-design.yml').read_bytes().replace(b'FABRIC_COMMIT_SHA', b'a'*40)
@@ -178,7 +181,7 @@ raise SystemExit(w.main())'''
             import hosted_design as hosted
             def api(method, path, payload=None):
                 return self.route(path, payload, 'bearer fake-gh')
-            with patch.object(hosted, 'generate', lambda skill, ctx: self.route('/design', [skill,ctx], None)):
+            with patch.object(hosted, 'generate', lambda skill, ctx, profile=None: self.route('/design', [skill,ctx], None)):
                 result = hosted.infer(hosted.prepare(api, '42', entry['version'], self.sha, rid, 1))
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, 'w') as archive:

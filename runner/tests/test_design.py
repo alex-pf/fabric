@@ -97,3 +97,110 @@ class Paid(unittest.TestCase):
         self.reply['choices'][0]['finish_reason'] = 'length'
         with self.assertRaises(design.GateError):
             self.generate()
+
+
+KIMI = {'api': 'anthropic-messages', 'model': 'kimi-k2-thinking', 'base_url': 'https://api.kimi.com/coding',
+        'max_completion_tokens': 16384}
+
+
+class Adapters(unittest.TestCase):
+    """#56: Design через адаптеры API — тот же один запрос без инструментов и та же квитанция."""
+
+    def run_infer(self, profile, replies, env=None):
+        identity = {'attempt': 1, 'profile': profile}
+        with patch.dict('os.environ', env if env is not None else {'LLM_API_KEY': 'fixture'}, clear=True), \
+                patch.object(design.request, 'build_opener') as build:
+            self.open = build.return_value.open
+            self.open.side_effect = replies
+            return design.infer((identity, {'issue': 'task'}))
+
+    @staticmethod
+    def message(**over):
+        reply = dict(type='message', id='msg_abc123', model='kimi-k2-thinking', stop_reason='end_turn',
+                     content=[dict(type='thinking', thinking='...'), dict(type='text', text='Document')],
+                     usage=dict(input_tokens=10, cache_read_input_tokens=5, output_tokens=7))
+        reply.update(over)
+        return BytesIO(json.dumps(reply).encode())
+
+    def test_anthropic_messages_single_request_and_receipt(self):
+        result = self.run_infer(KIMI, [self.message()])
+        req, = [c.args[0] for c in self.open.call_args_list]
+        self.assertEqual(req.full_url, 'https://api.kimi.com/coding/v1/messages')
+        self.assertEqual(req.get_header('X-api-key'), 'fixture')
+        payload = json.loads(req.data)
+        self.assertEqual((payload['model'], payload['max_tokens']), ('kimi-k2-thinking', 16384))
+        self.assertNotIn('tools', payload)
+        self.assertEqual(result['usage'], dict(prompt_tokens=15, completion_tokens=7, total_tokens=22))
+        self.assertEqual((result['provider'], result['generation'], result['doc']),
+                         ('anthropic-messages', 'msg_abc123', 'Document'))
+
+    def test_anthropic_denial_is_safe_and_final(self):
+        from email.message import Message
+        from urllib.error import HTTPError
+        body = b'{"type":"error","error":{"type":"rate_limit_error","message":"private details"}}'
+        with self.assertRaises(design.GateError) as err:
+            self.run_infer(KIMI, [HTTPError('private', 429, 'private', Message(), BytesIO(body))])
+        self.assertEqual(str(err.exception), 'Messages API completion: HTTP 429 code=rate_limit_error')
+        self.open.assert_called_once()
+
+    def test_anthropic_unfinished_or_relabelled_rejected(self):
+        for over in (dict(stop_reason='max_tokens'), dict(model='other'), dict(id='chatcmpl-x')):
+            with self.subTest(over=over), self.assertRaises(design.GateError):
+                self.run_infer(KIMI, [self.message(**over)])
+
+    def test_key_isolation(self):
+        with self.assertRaises(design.GateError):
+            self.run_infer(KIMI, [], env={'OPENAI_KEY_FOR_DEVELOPER': 'openai-only'})
+        self.open.assert_not_called()
+
+    def test_openai_compatible(self):
+        profile = dict(api='openai-compatible', model='m-1', base_url='https://router.example/api/v1',
+                       max_completion_tokens=4096)
+        reply = dict(id='gen-1', model='m-1', usage=dict(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+                     choices=[dict(finish_reason='stop', message=dict(content='Doc'))])
+        result = self.run_infer(profile, [BytesIO(json.dumps(reply).encode())])
+        req, = [c.args[0] for c in self.open.call_args_list]
+        self.assertEqual(req.full_url, 'https://router.example/api/v1/chat/completions')
+        self.assertEqual(result['doc'], 'Doc')
+
+
+class Profile(unittest.TestCase):
+    def api(self, text=None):
+        import base64
+        from urllib.error import HTTPError
+        from email.message import Message
+
+        def get(method, path, payload=None):
+            self.assertIn('/contents/.fabric.yaml?ref=', path)
+            if text is None:
+                raise HTTPError(path, 404, 'nf', Message(), BytesIO(b''))
+            return {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(text.encode()).decode()}
+        return get
+
+    BASE = ('version: 1\nboard: PVT_kwHOAFFxns4BtBKi\nengine: {name: fake, model: m}\nstages: [design, develop]\n'
+            'checks: ["true"]\nhumans: [alex-pf]\n')
+
+    def test_default_without_file_or_section(self):
+        import design as d
+        self.assertEqual(d.design_profile(self.api(None), 'a' * 40), d.default_profile())
+        self.assertEqual(d.design_profile(self.api(self.BASE), 'a' * 40), d.default_profile())
+        self.assertEqual(d.default_profile()['api'], 'openai')
+
+    def test_section_selects_adapter(self):
+        import design as d
+        text = self.BASE + 'design: {api: anthropic-messages, base_url: "https://api.kimi.com/coding", ' \
+                           'model: kimi-k2-thinking, max_completion_tokens: 16384}\n'
+        self.assertEqual(d.design_profile(self.api(text), 'a' * 40), KIMI)
+
+    def test_invalid_section_closes_gate(self):
+        import design as d
+        with self.assertRaises(d.GateError):
+            d.design_profile(self.api(self.BASE + 'design: {api: bogus, model: x}\n'), 'a' * 40)
+
+    def test_receipt_checks_profile(self):
+        import design as d
+        data = dict(provider='anthropic-messages', model='kimi-k2-thinking', generation='msg_1', doc='x',
+                    usage=dict(prompt_tokens=1, completion_tokens=1, total_tokens=2))
+        self.assertEqual(d.receipt(data, {}, KIMI)[0], 'kimi-k2-thinking')
+        with self.assertRaises(d.GateError):
+            d.receipt(data, {})  # профиль по умолчанию — OpenAI: чужая квитанция не принимается

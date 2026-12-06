@@ -53,13 +53,13 @@ def dispatch_record(comments, version):
     return bool(reserved), grants[0] if grants else None
 
 
-def remote_result(api, num, version, sha, comments):
+def remote_result(api, num, version, sha, comments, profile=None):
     reserved, rid = dispatch_record(comments, version)
     if rid is not None:
         run = api('GET', f'{BASE}/actions/runs/{rid}')
         if run['id'] != rid:
             raise GateError('не совпадает ID запуска')
-        return run_result(api, run, num, version, sha)
+        return run_result(api, run, num, version, sha, profile)
     if reserved:
         raise GateError('dispatch уже зарезервирован, повтор запрещён')
     publish(api, BASE, num, reservation(version))
@@ -72,17 +72,19 @@ def remote_result(api, num, version, sha, comments):
     raise Pending('workflow запрошен')
 
 
-def receipt(data, expected):
+def receipt(data, expected, profile=None):
+    profile = profile or default_profile()
     if (any(type(data.get(k)) is not type(v) or data[k] != v for k, v in expected.items())
-            or data.get('provider') != 'openai' or data.get('model') != model_name()
-            or not isinstance(data.get('generation'), str) or not re.fullmatch(r'chatcmpl-[A-Za-z0-9_-]{1,200}', data['generation'])
+            or data.get('provider') != profile['api'] or data.get('model') != profile['model']
+            or not isinstance(data.get('generation'), str)
+            or not re.fullmatch(GENERATION_ID[profile['api']], data['generation'])
             or not isinstance(data.get('doc'), str) or not 0 < len(data['doc'].strip()) <= 60_000):
         raise GateError('не подтверждены источник, модель или результат')
     counts = data.get('usage')
     keys = ('prompt_tokens', 'completion_tokens', 'total_tokens')
     if (not isinstance(counts, dict) or not all(type(counts.get(k)) is int and counts[k] > 0 for k in keys)
-            or counts['completion_tokens'] > MAX_COMPLETION or counts['total_tokens'] != counts['prompt_tokens'] + counts['completion_tokens']):
-        raise GateError('некорректная квитанция токенов OpenAI')
+            or counts['completion_tokens'] > profile['max_completion_tokens'] or counts['total_tokens'] != counts['prompt_tokens'] + counts['completion_tokens']):
+        raise GateError('некорректная квитанция токенов провайдера')
     return data['model'], data['generation'], {k: counts[k] for k in keys}, data['doc']
 
 
@@ -103,7 +105,7 @@ def archive(ident):
         return resp.read(MAX_BYTES + 1)
 
 
-def run_result(api, run, num, version, sha):
+def run_result(api, run, num, version, sha, profile=None):
     if not (run['repository']['full_name'] == run['head_repository']['full_name'] == REPO
             and run['head_branch'] == 'main' and run['head_sha'] == sha and run['path'] == WORKFLOW
             and run['event'] == 'workflow_dispatch' and run['display_title'] == f'Design #{num} {version}'):
@@ -128,7 +130,10 @@ def run_result(api, run, num, version, sha):
         if z.namelist() != ['result.json'] or z.infolist()[0].file_size > MAX_BYTES:
             raise GateError('неожиданное содержимое архива')
         result = json.loads(z.read('result.json'))
-    return receipt(result, dict(repo=REPO, issue=num, sha=sha, version=version, run_id=rid, attempt=attempt))
+    expected = dict(repo=REPO, issue=num, sha=sha, version=version, run_id=rid, attempt=attempt)
+    if profile and profile != default_profile():
+        expected['profile'] = profile
+    return receipt(result, expected, profile)
 
 
 def publish(api, base, num, body):
@@ -198,6 +203,45 @@ def model_name():
     return cfg['model']
 
 
+def default_profile():
+    """Профиль Design по умолчанию — прежний OpenAI (#45); проверяется закреплённым config.yaml."""
+    return dict(api='openai', model=model_name(), base_url='', max_completion_tokens=MAX_COMPLETION)
+
+
+def design_profile(api, sha):
+    """Профиль Design продукта из `.fabric.yaml` на проверенном SHA (#56); без секции — OpenAI."""
+    try:
+        entry = api('GET', f'{BASE}/contents/.fabric.yaml?ref={sha}')
+    except Exception as exc:  # HTTPError (watchdog, hosted) или GitHubError (диспетчер Actions)
+        if 404 not in (getattr(exc, 'code', None), getattr(exc, 'status', None)):
+            raise
+        return default_profile()
+    if entry.get('type') != 'file' or entry.get('encoding') != 'base64':
+        raise GateError('неожиданный формат .fabric.yaml')
+    import yaml
+    import fabric_config
+    raw = yaml.safe_load(base64.b64decode(entry['content']).decode())
+    if not isinstance(raw, dict) or 'design' not in raw:
+        return default_profile()
+    try:
+        cfg = fabric_config.parse(raw)
+    except fabric_config.ConfigError as exc:
+        raise GateError(f'.fabric.yaml: {exc}') from None
+    profile = dict(cfg.design)
+    return default_profile() if profile == default_profile() else profile
+
+
+GENERATION_ID = {'openai': r'chatcmpl-[A-Za-z0-9_-]{1,200}', 'anthropic-messages': r'msg_[A-Za-z0-9_-]{1,200}',
+                 'openai-compatible': r'[A-Za-z0-9_.:-]{1,200}'}
+
+
+def provider_label(profile):
+    if profile['api'] == 'openai':
+        return 'OpenAI API'
+    host = urlsplit(profile['base_url'] or 'https://api.anthropic.com').hostname
+    return ('Anthropic Messages API' if profile['api'] == 'anthropic-messages' else 'OpenAI-совместимый API') + f' {host}'
+
+
 CLARIFICATION = '<!-- fabric:design-clarification '
 
 
@@ -242,7 +286,11 @@ def collect(api, num, sha, *, load=False):
                'обсуждение': [c['body'] for c in comments if c['user']['login'] == repo.split('/')[0]
                              or c['user']['login'] == 'pfbot13' and c['body'].startswith((CLARIFICATION, handoff.MARK + '\nDesign: '))],
                'источники': {p: f['sha'] for p, f in files.items()}}
-    version = digest(['hosted-openai-design-v3', model_name(), sha, skill, context])
+    profile = design_profile(api, sha)
+    if profile == default_profile():  # прежняя версия контекста OpenAI побайтово
+        version = digest(['hosted-openai-design-v3', model_name(), sha, skill, context])
+    else:
+        version = digest(['hosted-design-v4', profile, sha, skill, context])
     if load:
         sources = {}
         for p, f in files.items():
@@ -277,13 +325,14 @@ def ensure(api, item, wait=None, *, sha=None):
                 question(api, base, num, 'Уточните публичную часть ответа: ' + wait['problem'].splitlines()[0][8:])
             comments.append(publish(api, base, num, mark + public[1].strip()))
             version, ctx, comments = collect(api, num, sha)
-    model, generation, usage, doc = remote_result(api, num, version, sha, comments)
+    profile = design_profile(api, sha)
+    model, generation, usage, doc = remote_result(api, num, version, sha, comments, profile)
     if main_sha(api) != sha or collect(api, num, sha)[0] != version:
         raise GateError('контекст изменился; нужен новый Design')
     if match := re.search(r'(?:^|\n)Вопрос: ([^\n]{1,2000})$', doc):
         question(api, base, num, match[1])
     validate(doc, criteria)
-    body = (f'<!-- fabric:design:v3 {version} -->\n**Design** · OpenAI API `{model}` · `{generation}` · '
+    body = (f'<!-- fabric:design:v3 {version} -->\n**Design** · {provider_label(profile)} `{model}` · `{generation}` · '
             f"токены (вход/выход/всего): {usage['prompt_tokens']}/{usage['completion_tokens']}/{usage['total_tokens']}\n\n{doc}")
     for c in reversed(comments):
         if (c['body'] == body and c['user']['login'] == 'pfbot13' and

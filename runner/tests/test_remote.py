@@ -99,7 +99,8 @@ class Remote(unittest.TestCase):
         from hosted_design import prepare
         sha, ver = 'b'*40, 'a'*64
         api = Mock()
-        with patch('hosted_design.main_sha', return_value=sha), patch('hosted_design.collect', return_value=(ver,{'критерии':{'AC1':'one'}},self.claims(ver))):
+        with patch('hosted_design.main_sha', return_value=sha), patch('hosted_design.collect', return_value=(ver,{'критерии':{'AC1':'one'}},self.claims(ver))), \
+                patch('hosted_design.design_profile', return_value=design.default_profile()):
             prepare(api,'42',ver,sha,11,1)
             for rid, attempt in [(11,2),(12,1)]:
                 with self.assertRaises(design.GateError):

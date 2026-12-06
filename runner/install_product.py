@@ -9,8 +9,10 @@
   runner/templates/product/ с пином на --fabric-sha; расхождение с main продукта → PR.
 - `.fabric.yaml` и `AGENTS.md` создаются, только если их нет: из --fabric-yaml/--agents-md
   или из шаблона (тогда нужны --board/--engine/--model). Существующие не перезаписываются.
+- Продукт с этапом design в .fabric.yaml получает и `.github/workflows/fabric-design.yml` из шаблона
+  на том же пине: его байты сверяет design.verify_workflow.
 - Нет расхождений → ничего не делает (идемпотентно). --check → код 1 при расхождении, без изменений.
-- Токен бота: FABRIC_BOT_TOKEN или GH_TOKEN. Шаблон Design (fabric-design.yml) не трогается.
+- Токен бота: FABRIC_BOT_TOKEN или GH_TOKEN.
 """
 from __future__ import annotations
 
@@ -80,10 +82,25 @@ def verify_sha(gh, sha: str) -> None:
         raise InstallError(f'коммит {sha[:8]} не входит в main {FABRIC_REPO}: ставим только проверенный код')
 
 
+DESIGN_WORKFLOW = ('.github/workflows/fabric-design.yml', Path('..') / 'g1' / 'fabric-design.yml')
+
+
+def uses_design(gh, repo: str) -> bool:
+    text = remote_file(gh, repo, '.fabric.yaml', 'main')
+    if text is None:
+        return False
+    import yaml
+    data = yaml.safe_load(text)
+    return isinstance(data, dict) and 'design' in (data.get('stages') or [])
+
+
 def plan(gh, args) -> dict:
     """Файлы, которые нужно записать в продукт: path → содержимое."""
     changes = {}
-    for path, template in WRAPPERS.items():
+    wrappers = dict(WRAPPERS)
+    if uses_design(gh, args.repo):  # workflow Design сверяется design.verify_workflow — тот же пин
+        wrappers[DESIGN_WORKFLOW[0]] = DESIGN_WORKFLOW[1]
+    for path, template in wrappers.items():
         want = render_wrapper(template, args.fabric_sha)
         if remote_file(gh, args.repo, path, 'main') != want:
             changes[path] = want

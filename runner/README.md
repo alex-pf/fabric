@@ -40,7 +40,9 @@ Todo → Design → Implementation → Quality Gates → Self-Review → Need Re
 - **Approved**: решение человека. Раннер (pfbot13) squash-merge'ит связанный PR и двигает карточку в Done.
 - Ворота g1: PR обязателен, approval в GitHub не требуется — его заменяет колонка Approved (ruleset `protect-main`, 0 approvals).
 
-## Design через OpenAI API
+## Design через API провайдера
+
+Провайдер Design задаёт секция `design` в `.fabric.yaml` продукта ([контракт](../docs/product-contract.md)); без неё — OpenAI `gpt-6.2-sol`, как ниже. Для других адаптеров ключ — секрет `LLM_API_KEY` в Environment `fabric-design`, остальные ворота (один запрос на версию контекста, квитанция, матрица AC) те же.
 
 1. После review Fabric скопируйте [шаблон](templates/g1/fabric-design.yml) в G1 как `.github/workflows/fabric-design.yml` через PR в `main`. Вместо `FABRIC_COMMIT_SHA` вставьте полный 40-символьный SHA проверенного коммита **alex-pf/fabric**; остальной файл не меняйте. Watchdog сверяет его байты с установленным шаблоном. При обновлении согласуйте версию watchdog и SHA в G1. В workflow нет checkout G1, событий PR или установки зависимостей: выполняется только закреплённый Python-код Fabric.
 2. `OPENAI_KEY_FOR_DEVELOPER` хранится только в G1 Environment `fabric-design`. Разрешите deployments только из ветки `main`, без тегов. Не создавайте одноимённый repository/organization secret. Ключ передаётся только в `env` шага `infer` на временном `ubuntu-24.04`, не в watchdog, аргументы процесса, журнал или артефакт. На VPS он не нужен.
