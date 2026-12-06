@@ -1,0 +1,12 @@
+# Контракт продукта для фабрики: https://github.com/alex-pf/fabric/blob/main/docs/product-contract.md
+version: 1
+board: FABRIC_BOARD
+engine:
+  name: FABRIC_ENGINE
+  provider: FABRIC_PROVIDER
+  model: FABRIC_MODEL
+stages: [develop]
+setup: []
+checks:
+  - echo "задайте команды проверок продукта" && exit 1
+humans: [FABRIC_HUMAN]
