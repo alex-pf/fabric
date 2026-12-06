@@ -34,3 +34,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: raven-actions/actionlint@v2
+
+  engines-smoke:
+    name: engines-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [hermes, codex]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ${{ matrix.engine }}
+        run: bash engines/${{ matrix.engine }}/install.sh
+      - name: CLI on PATH
+        run: |
+          case "${{ matrix.engine }}" in
+            hermes) hermes --version && hermes chat --help > /dev/null ;;
+            codex) codex --version && codex exec --help > /dev/null ;;
+          esac
