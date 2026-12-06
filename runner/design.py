@@ -179,7 +179,9 @@ def acceptance(body):
 def validate(text, criteria):
     if not isinstance(text, str) or not text.endswith('\n' + READY) or len(text) > 60_000 or '<!--' in text:
         raise GateError('неполный или блокирующий дизайн')
-    parts = re.split(r'^## (.+)$', text.removesuffix(READY), flags=re.M)
+    # Делим только по обязательным заголовкам: `##` внутри раздела (например, черновик раздела README) — содержимое.
+    known = '|'.join(re.escape(h) for h in HEADINGS)
+    parts = re.split(rf'^## ({known})[ \t]*$', text.removesuffix(READY), flags=re.M)
     if tuple(parts[1::2]) != HEADINGS or not all(s.strip() for s in parts[2::2]):
         raise GateError('не выполнен формат чек-листа')
     rows = re.findall(r'^(AC\d+):[ \t]*[^→\n]+→[^→\n]+→[^→\n]+$', parts[4], re.M)
