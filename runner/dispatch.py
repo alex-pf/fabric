@@ -120,16 +120,24 @@ class Dispatcher:
             return
         board.move(self.gh, self.cfg.board, card.item['id'], column)
 
-    def run_active(self, card: Card) -> bool:
+    def last_run(self, card: Card) -> dict:
+        """Последний запуск агента по задаче; {'status': 'queued'} — ещё не виден в API сразу после dispatch."""
         if not card.run_id:
-            return False
+            return {}
         try:
-            run = self.gh.rest('GET', f'/repos/{self.repo}/actions/runs/{card.run_id}')
+            return self.gh.rest('GET', f'/repos/{self.repo}/actions/runs/{card.run_id}')
         except GitHubError as exc:
-            if exc.status == 404:  # ещё не виден в API сразу после dispatch
-                return bool(card.run_at and now() - card.run_at < DISPATCH_GRACE)
+            if exc.status == 404:
+                return {'status': 'queued'} if card.run_at and now() - card.run_at < DISPATCH_GRACE else {}
             raise
-        return run.get('status') in ACTIVE
+
+    def run_active(self, card: Card) -> bool:
+        return self.last_run(card).get('status') in ACTIVE
+
+    def finished_with_pr(self, card: Card, run: dict) -> bool:
+        """Агент закончил, PR открыт, а карточку в In Progress вернула автоматизация доски."""
+        return (run.get('conclusion') == 'success' and not card.quota_after_run
+                and board.linked_open_pr(self.gh, card.item['content']['id']) is not None)
 
     # ------------------------------------------------------------ колонки
 
@@ -228,9 +236,13 @@ class Dispatcher:
             if card.status != 'In Progress':
                 continue
             try:
-                if self.run_active(card):
+                run = self.last_run(card)
+                if run.get('status') in ACTIVE:
                     busy = True
                     self.log(f'#{card.number}: агент работает (запуск {card.run_id})')
+                elif self.finished_with_pr(card, run):
+                    self.log(f'#{card.number}: PR готов, карточка возвращается в ревью')
+                    self.move(card, board.REVIEW)
                 else:
                     self.requeue(card)
             except Exception as exc:  # noqa: BLE001

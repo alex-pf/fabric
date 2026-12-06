@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agent_stage as st  # noqa: E402
+st.SETTLE_SEC = 0
 import board  # noqa: E402
 
 REPO = 'alex-pf/product'
@@ -31,6 +32,7 @@ class FakeGitHub:
         self.issue = {'state': 'open', 'title': 'Сохранение состояния', 'body': '## Критерии приёмки\n1. работает',
                       'node_id': 'I_1'}
         self.comments, self.prs, self.moves = [], [], []
+        self.automation = 0  # сколько раз автоматизация доски перебьёт наш перевод
         if design:
             self.add_comment('pfbot13', '<!-- fabric:design:v3 abc -->\n**Design**\nрешение')
 
@@ -64,8 +66,10 @@ class FakeGitHub:
 
     def graphql(self, query, variables):
         if query is board.ITEM_QUERY:
+            status = 'Need Review' if self.moves and not self.automation else 'In Progress'
+            self.automation = max(0, self.automation - 1)
             return {'node': {'projectItems': {'nodes': [
-                {'id': 'ITEM_1', 'project': {'id': BOARD}, 'fieldValueByName': {'name': 'In Progress'}}]}}}
+                {'id': 'ITEM_1', 'project': {'id': BOARD}, 'fieldValueByName': {'name': status}}]}}}
         if query is board.FIELD_QUERY:
             return {'node': {'field': {'id': 'F', 'options': [{'id': 'o1', 'name': 'In Progress'},
                                                               {'id': 'o2', 'name': 'Need Review'}]}}}
@@ -152,6 +156,13 @@ class Stage(unittest.TestCase):
         files = sh(self.origin, 'git', 'ls-tree', '-r', '--name-only', 'feature/7-sohranenie-sostoyaniya').split()
         self.assertIn('lib/feature.txt', files)
         self.assertFalse(any(f.startswith('.fabric-out') for f in files))
+
+    def test_board_automation_race_is_retried(self):
+        self.gh.automation = 2  # первый чек после issue_item + первый повтор перебиты
+        self.agent_job(FABRIC_FAKE_RESULT='{"status": "done", "title": "docs: раздел README (#7)"}')
+        self.assertEqual(self.publish_job(), 0)
+        self.assertGreaterEqual(len(self.gh.moves), 2)
+        self.assertEqual(self.gh.prs[0]['title'], 'docs: раздел README (#7)')  # без двойного (#7)
 
     def test_resume_continues_branch_and_updates_pr(self):
         self.agent_job()

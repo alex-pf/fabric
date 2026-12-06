@@ -29,6 +29,7 @@ class FakeGitHub:
         self.items, self.comments, self.runs = [], {}, {}
         self.moves, self.posted, self.merged, self.dispatched = [], [], [], []
         self.next_comment = 1000
+        self.pr_open = True
 
     def card(self, number, status, repo=REPO):
         owner, name = repo.split('/')
@@ -49,9 +50,10 @@ class FakeGitHub:
         if query is board.ITEMS_QUERY:
             return {'node': {'items': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': self.items}}}
         if query is board.LINKED_PR_QUERY:
-            return {'node': {'timelineItems': {'nodes': [{'source': {'number': 77, 'state': 'OPEN', 'url': ''}}]}}}
+            state = 'OPEN' if self.pr_open else 'CLOSED'
+            return {'node': {'timelineItems': {'nodes': [{'source': {'number': 77, 'state': state, 'url': ''}}]}}}
         if query is board.FIELD_QUERY:
-            names = ['Todo', 'In Progress', 'Need Review', 'Approved', 'Done']
+            names = ['Todo', 'In Progress', 'need review', 'Approved', 'Done']
             return {'node': {'field': {'id': 'F', 'options': [{'id': n, 'name': n} for n in names]}}}
         if query is board.MOVE:
             item = next(i for i in self.items if i['id'] == variables['itemId'])
@@ -73,7 +75,8 @@ class FakeGitHub:
             rid = int(path.rsplit('/', 1)[1])
             if rid not in self.runs:
                 raise GitHubError(404, 'Not Found')
-            return {'id': rid, 'status': self.runs[rid]}
+            status, _, conclusion = self.runs[rid].partition(':')
+            return {'id': rid, 'status': status, 'conclusion': conclusion or None}
         if method == 'POST' and path.endswith('/dispatches'):
             self.dispatched.append(payload['inputs']['issue'])
             return {'workflow_run_id': 555}
@@ -136,6 +139,22 @@ class Tick(unittest.TestCase):
         self.assertEqual(self.gh.status(1), 'Todo')
         self.assertRegex(self.markers(1)[0], r'<!-- fabric:requeue \S+ fail -->')
         self.assertIn('попытка 1/10', self.gh.posted[0][1])
+
+    def test_successful_run_with_pr_goes_back_to_review(self):
+        self.gh.card(1, 'In Progress')
+        self.gh.say(1, 'pfbot13', f'<!-- fabric:dispatch 9 {ago(30)} -->')
+        self.gh.runs[9] = 'completed:success'
+        self.tick()
+        self.assertEqual(self.gh.status(1), 'need review')
+        self.assertEqual(self.gh.posted, [])
+
+    def test_successful_run_without_pr_is_requeued(self):
+        self.gh.pr_open = False
+        self.gh.card(1, 'In Progress')
+        self.gh.say(1, 'pfbot13', f'<!-- fabric:dispatch 9 {ago(30)} -->')
+        self.gh.runs[9] = 'completed:success'
+        self.tick()
+        self.assertEqual(self.gh.status(1), 'Todo')
 
     def test_cooldown(self):
         self.gh.card(1, 'In Progress')
