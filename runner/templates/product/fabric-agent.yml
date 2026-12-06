@@ -1,0 +1,25 @@
+# Установлено fabric (install_product.py). Не правьте вручную: обновление — PR от фабрики.
+# Запускает диспетчер (fabric-dispatch.yml) с номером issue; вручную — только для отладки.
+name: Fabric agent
+run-name: 'Fabric agent #${{ inputs.issue }}'
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Номер issue продукта
+        required: true
+        type: string
+permissions:
+  contents: read
+  issues: read
+concurrency:
+  group: fabric-agent-${{ inputs.issue }}
+  cancel-in-progress: false
+jobs:
+  agent:
+    if: github.ref == 'refs/heads/main'
+    uses: alex-pf/fabric/.github/workflows/agent.yml@FABRIC_COMMIT_SHA
+    with:
+      issue: ${{ inputs.issue }}
+      fabric_ref: FABRIC_COMMIT_SHA
+    secrets: inherit

@@ -1,0 +1,21 @@
+# Установлено fabric (install_product.py). Не правьте вручную: обновление — PR от фабрики.
+name: Fabric dispatch
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Только логировать решения диспетчера
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  dispatch:
+    if: github.ref == 'refs/heads/main'
+    uses: alex-pf/fabric/.github/workflows/dispatch.yml@FABRIC_COMMIT_SHA
+    with:
+      fabric_ref: FABRIC_COMMIT_SHA
+      dry_run: ${{ inputs.dry_run == true }}
+    secrets: inherit
