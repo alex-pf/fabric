@@ -184,7 +184,9 @@ def validate(text, criteria):
     parts = re.split(rf'^## ({known})[ \t]*$', text.removesuffix(READY), flags=re.M)
     if tuple(parts[1::2]) != HEADINGS or not all(s.strip() for s in parts[2::2]):
         raise GateError('не выполнен формат чек-листа')
-    rows = re.findall(r'^(AC\d+):[ \t]*[^→\n]+→[^→\n]+→[^→\n]+$', parts[4], re.M)
+    # Строка матрицы: «ACn: критерий → решение → проверка»; стрелки внутри текста допустимы, сегменты непустые.
+    rows = [m[1] for m in re.finditer(r'^(AC\d+):(.+)$', parts[4], re.M)
+            if len(seg := m[2].split('→')) >= 3 and all(x.strip() for x in seg)]
     if sorted(rows) != sorted(criteria) or not rows:
         raise GateError('не все критерии покрыты решениями и тестами')
 
