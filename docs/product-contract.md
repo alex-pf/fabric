@@ -15,9 +15,9 @@ engine:
   model: kimi-k2-thinking
   reasoning: high               # необязательно
 stages: [design, develop]       # включённые этапы, opt-in
-setup:                          # bash на ubuntu-runner до старта агента
-  - git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$RUNNER_TOOL_CACHE/flutter"
-  - echo "$RUNNER_TOOL_CACHE/flutter/bin" >> "$GITHUB_PATH"
+setup:                          # bash на ubuntu-runner до старта агента; ставить в $FABRIC_TOOLS (кешируется)
+  - test -d "$FABRIC_TOOLS/flutter" || git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$FABRIC_TOOLS/flutter"
+  - echo "$FABRIC_TOOLS/flutter/bin" >> "$GITHUB_PATH"
 checks:                         # ворота качества, по порядку; все должны пройти
   - flutter analyze
   - flutter test
@@ -39,8 +39,8 @@ limits:                         # всё необязательно, ниже �
 | `engine.provider` | нет | Провайдер, если движок мультипровайдерный (например, `kimi-coding`, `openrouter` у `hermes`). |
 | `engine.reasoning` | нет | Уровень рассуждений, если движок его поддерживает. |
 | `stages` | да | Непустое подмножество `design`, `develop`, без повторов. |
-| `setup` | нет | Shell-команды подготовки тулчейна. Выполняются одним bash-скриптом с `set -euo pipefail`; результат кешируется по хешу команд. |
-| `checks` | да | Команды ворот качества. Workflow сам прогоняет их перед переводом карточки в Need Review; агент гоняет те же команды во время работы. |
+| `setup` | нет | Shell-команды подготовки тулчейна, выполняются одним bash-скриптом с `set -euo pipefail` в корне продукта. Ставить инструменты в `$FABRIC_TOOLS`: каталог кешируется между запусками по хешу команд, поэтому команды должны быть идемпотентны (`test -d … \|\| …`). |
+| `checks` | да | Команды ворот качества. Этап агента прогоняет их после работы агента; красные — раунд исправлений, затем вопрос человеку вместо PR. Это фильтр до PR, а не замена CI продукта: обязательные проверки ruleset на PR остаются главными воротами. |
 | `humans` | да | GitHub-логины людей. Только их ответ снимает паузу `needs-human`. |
 | `limits.timeout_minutes` | нет | Таймаут одного прогона движка. Таймаут джобы — на 15 минут больше. |
 | `limits.fix_rounds` | нет | Сколько раз агент получает журнал красных `checks` на исправление (≥ 0). |
@@ -68,3 +68,18 @@ limits:                         # всё необязательно, ниже �
 5. **Спецификации** — где лежат продуктовые документы и что делать при противоречии задачи и спецификации (вопрос человеку, а не догадка).
 
 Чего в `AGENTS.md` не должно быть: инструкций про GitHub, ветки, PR и доску. Этим владеет fabric, агенту токен не передаётся (ADR-0004).
+
+## Как этап агента использует контракт
+
+Обёртка продукта `fabric-agent.yml` вызывает [`agent.yml`](../.github/workflows/agent.yml) fabric на одну issue. Три джобы:
+
+1. **`config`** — проверяет `.fabric.yaml`, вычисляет таймаут и ключ кеша.
+2. **`agent`** — без токена бота.
+   - `setup` и `install.sh` движка;
+   - `prepare`: читает issue встроенным `GITHUB_TOKEN`, продолжает ветку `feature/<N>-…` с origin или создаёт её от `main`;
+   - `run`: движок и `checks` с раундами исправлений;
+   - `bundle`: незакоммиченная работа фиксируется WIP-коммитом, ветка и `.fabric-out/` упаковываются в артефакт.
+3. **`publish`** — чистая VM, токен `pfbot13`, код агента не исполняется. Принимает артефакт как данные:
+   - изменения в `.github/`, `.fabric.yaml` или `AGENTS.md` не публикуются — вместо них вопрос человеку;
+   - переписывание истории ветки на origin отклоняется;
+   - дальше push, создание или обновление PR, комментарий `needs-human` или `quota-until`, карточка в Need Review.

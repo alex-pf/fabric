@@ -164,16 +164,18 @@ def github_output(cfg: Config) -> str:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) not in (1, 2) or (len(argv) == 2 and argv[1] != '--github-output'):
-        print('usage: fabric_config.py PATH [--github-output]', file=sys.stderr)
+    if len(argv) not in (1, 2) or (len(argv) == 2 and argv[1] not in ('--github-output', '--setup-script')):
+        print('usage: fabric_config.py PATH [--github-output | --setup-script]', file=sys.stderr)
         return 2
     try:
         cfg = load(argv[0])
     except ConfigError as exc:
         print(f'::error::.fabric.yaml: {exc}', file=sys.stderr)
         return 1
-    if len(argv) == 2:
+    if argv[1:] == ['--github-output']:
         sys.stdout.write(github_output(cfg))
+    elif argv[1:] == ['--setup-script']:
+        print('\n'.join(('set -euo pipefail', *cfg.setup)))
     else:
         print(json.dumps(dataclasses.asdict(cfg), ensure_ascii=False, indent=1))
     return 0

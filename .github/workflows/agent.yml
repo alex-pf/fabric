@@ -1,0 +1,164 @@
+# Этап агента для продукта (ADR-0004). Вызывается обёрткой продукта fabric-agent.yml:
+#   uses: alex-pf/fabric/.github/workflows/agent.yml@<SHA>  with: {issue, fabric_ref: <тот же SHA>}  secrets: inherit
+# Джоба agent не получает токена бота; публикацию ведёт отдельная джоба на чистой VM.
+name: Fabric agent (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      issue:
+        description: Номер issue продукта
+        required: true
+        type: string
+      fabric_ref:
+        description: Полный SHA fabric, тот же, что в uses обёртки
+        required: true
+        type: string
+      stage:
+        description: Этап агента
+        required: false
+        type: string
+        default: develop
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      engine_name: ${{ steps.cfg.outputs.engine_name }}
+      job_timeout_minutes: ${{ steps.cfg.outputs.job_timeout_minutes }}
+      setup_hash: ${{ steps.cfg.outputs.setup_hash }}
+    steps:
+      - name: Validate inputs
+        env:
+          ISSUE: ${{ inputs.issue }}
+          FABRIC_REF: ${{ inputs.fabric_ref }}
+          STAGE: ${{ inputs.stage }}
+        run: |
+          [[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "::error::issue: ожидался номер"; exit 1; }
+          [[ "$FABRIC_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::fabric_ref: ожидался полный SHA"; exit 1; }
+          [ "$STAGE" = develop ] || { echo "::error::stage: поддерживается только develop"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: product
+          sparse-checkout: .fabric.yaml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alex-pf/fabric
+          ref: ${{ inputs.fabric_ref }}
+          path: fabric
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install --require-hashes -r fabric/runner/requirements.txt
+      - id: cfg
+        run: python3 fabric/runner/fabric_config.py product/.fabric.yaml --github-output >> "$GITHUB_OUTPUT"
+
+  agent:
+    needs: config
+    runs-on: ubuntu-24.04
+    environment: fabric-agent
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.job_timeout_minutes) }}
+    env:
+      ISSUE: ${{ inputs.issue }}
+      PRODUCT_REPO: ${{ github.repository }}
+      PRODUCT_DIR: ${{ github.workspace }}/product
+      FABRIC_OUT: ${{ runner.temp }}/fabric-out
+      FABRIC_TOOLS: ${{ runner.tool_cache }}/fabric-tools
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alex-pf/fabric
+          ref: ${{ inputs.fabric_ref }}
+          path: fabric
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install --require-hashes -r fabric/runner/requirements.txt
+      - name: Restore product toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/fabric-tools
+          key: fabric-tools-${{ runner.os }}-${{ needs.config.outputs.setup_hash }}
+      - name: Product setup (.fabric.yaml)
+        working-directory: product
+        run: |
+          mkdir -p "$FABRIC_TOOLS"
+          python3 ../fabric/runner/fabric_config.py .fabric.yaml --setup-script > "$RUNNER_TEMP/setup.sh"
+          bash "$RUNNER_TEMP/setup.sh"
+      - name: Install engine ${{ needs.config.outputs.engine_name }}
+        run: bash fabric/engines/${{ needs.config.outputs.engine_name }}/install.sh
+      - name: Prepare issue context and branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 fabric/runner/agent_stage.py prepare
+      - name: Run agent and quality gates
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: python3 fabric/runner/agent_stage.py run
+      - name: Bundle result
+        if: ${{ !cancelled() }}
+        run: python3 fabric/runner/agent_stage.py bundle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: fabric-agent-${{ inputs.issue }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fabric-out
+          if-no-files-found: ignore
+          retention-days: 7
+          include-hidden-files: true
+
+  publish:
+    needs: [config, agent]
+    if: ${{ !cancelled() && needs.config.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: fabric-agent
+    timeout-minutes: 10
+    env:
+      ISSUE: ${{ inputs.issue }}
+      PRODUCT_REPO: ${{ github.repository }}
+      PRODUCT_DIR: ${{ github.workspace }}/product
+      FABRIC_OUT: ${{ runner.temp }}/fabric-out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alex-pf/fabric
+          ref: ${{ inputs.fabric_ref }}
+          path: fabric
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install --require-hashes -r fabric/runner/requirements.txt
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          name: fabric-agent-${{ inputs.issue }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fabric-out
+      - name: Publish branch, PR and card
+        env:
+          FABRIC_BOT_TOKEN: ${{ secrets.FABRIC_BOT_TOKEN }}
+          # Только для маскирования в публикуемом тексте; агентского кода в этой джобе нет.
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: python3 fabric/runner/agent_stage.py publish

@@ -179,6 +179,12 @@ class GithubOutput(Base):
         self.assertEqual(json.loads(out['config_json'])['checks'], ['flutter analyze', 'flutter test'])
         self.assertRegex(out['setup_hash'], '^[0-9a-f]{16}$')
 
+    def test_cli_setup_script(self):
+        path = self.root / '.fabric.yaml'
+        path.write_text(VALID.replace('name: fake', 'name: hermes'))
+        proc = subprocess.run([sys.executable, str(CLI), str(path), '--setup-script'], capture_output=True, text=True)
+        self.assertEqual((proc.returncode, proc.stdout), (0, 'set -euo pipefail\necho setup\n'), proc.stderr)
+
     def test_cli_reports_errors(self):
         path = self.root / '.fabric.yaml'
         path.write_text(VALID.replace('version: 1', 'version: 2'))
