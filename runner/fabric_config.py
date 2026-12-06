@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Контракт продукта: чтение и строгая проверка `.fabric.yaml` (ADR-0004, docs/product-contract.md).
+
+Использование в workflow:
+    python3 runner/fabric_config.py path/to/.fabric.yaml --github-output
+печатает плоские значения в формате `$GITHUB_OUTPUT` (многострочные — через разделитель).
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import re
+import secrets
+import sys
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+ENGINES = ROOT / 'engines'
+STAGES = ('design', 'develop')
+LIMIT_DEFAULTS = {
+    'timeout_minutes': 60,
+    'fix_rounds': 2,
+    'resume_cooldown_minutes': 30,
+    'max_resume_attempts': 10,
+    'quota_backoff_minutes': 30,
+}
+LIMIT_MIN = {'fix_rounds': 0}  # остальные лимиты — строго положительные
+JOB_MARGIN_MINUTES = 15  # запас джобы сверх таймаута движка: setup, проверки, публикация
+NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
+LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})')
+BOARD = re.compile(r'PVT_[A-Za-z0-9_-]{4,64}')
+
+
+class ConfigError(ValueError):
+    """Понятное описание ошибки конфигурации продукта."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Engine:
+    name: str
+    model: str
+    provider: str = ''
+    reasoning: str = ''
+
+
+@dataclasses.dataclass(frozen=True)
+class Config:
+    version: int
+    board: str
+    engine: Engine
+    stages: tuple[str, ...]
+    setup: tuple[str, ...]
+    checks: tuple[str, ...]
+    humans: tuple[str, ...]
+    limits: dict
+
+    @property
+    def job_timeout_minutes(self) -> int:
+        return self.limits['timeout_minutes'] + JOB_MARGIN_MINUTES
+
+
+def _mapping(value, where: str, required: set[str], optional: set[str]) -> dict:
+    if not isinstance(value, dict):
+        raise ConfigError(f'{where}: ожидался словарь')
+    keys = set(value)
+    if unknown := keys - required - optional:
+        raise ConfigError(f'{where}: неизвестные ключи: {", ".join(sorted(map(str, unknown)))}')
+    if missing := required - keys:
+        raise ConfigError(f'{where}: нет обязательных ключей: {", ".join(sorted(missing))}')
+    return value
+
+
+def _text(value, where: str, pattern: re.Pattern | None = None) -> str:
+    if not isinstance(value, str) or not value.strip() or '\n' in value:
+        raise ConfigError(f'{where}: ожидалась непустая строка в одну строку')
+    if pattern and not pattern.fullmatch(value):
+        raise ConfigError(f'{where}: недопустимый формат')
+    return value
+
+
+def _texts(value, where: str, *, allow_empty: bool, pattern: re.Pattern | None = None) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ConfigError(f'{where}: ожидался список строк')
+    if not value and not allow_empty:
+        raise ConfigError(f'{where}: список не может быть пустым')
+    items = tuple(_text(v, f'{where}[{i}]', pattern) for i, v in enumerate(value))
+    if len(set(items)) != len(items):
+        raise ConfigError(f'{where}: повторяющиеся значения')
+    return items
+
+
+def parse(data, engines_dir: Path = ENGINES) -> Config:
+    top = _mapping(data, '.fabric.yaml', {'version', 'board', 'engine', 'stages', 'checks', 'humans'},
+                   {'setup', 'limits'})
+    if type(top['version']) is not int or top['version'] != 1:
+        raise ConfigError('version: поддерживается только 1')
+    eng = _mapping(top['engine'], 'engine', {'name', 'model'}, {'provider', 'reasoning'})
+    name = _text(eng['name'], 'engine.name', NAME)
+    if not (engines_dir / name / 'run.sh').is_file():
+        raise ConfigError(f'engine.name: нет адаптера engines/{name}/run.sh')
+    engine = Engine(name=name, model=_text(eng['model'], 'engine.model'),
+                    provider=_text(eng['provider'], 'engine.provider') if 'provider' in eng else '',
+                    reasoning=_text(eng['reasoning'], 'engine.reasoning') if 'reasoning' in eng else '')
+    stages = _texts(top['stages'], 'stages', allow_empty=False)
+    if unknown := [s for s in stages if s not in STAGES]:
+        raise ConfigError(f'stages: неизвестные этапы: {", ".join(unknown)}; доступны: {", ".join(STAGES)}')
+    limits = dict(LIMIT_DEFAULTS)
+    raw_limits = _mapping(top.get('limits', {}), 'limits', set(), set(LIMIT_DEFAULTS))
+    for key, value in raw_limits.items():
+        low = LIMIT_MIN.get(key, 1)
+        if type(value) is not int or value < low:
+            raise ConfigError(f'limits.{key}: ожидалось целое ≥ {low}')
+        limits[key] = value
+    return Config(
+        version=1,
+        board=_text(top['board'], 'board', BOARD),
+        engine=engine,
+        stages=stages,
+        setup=_texts(top.get('setup', []), 'setup', allow_empty=True),
+        checks=_texts(top['checks'], 'checks', allow_empty=False),
+        humans=_texts(top['humans'], 'humans', allow_empty=False, pattern=LOGIN),
+        limits=limits,
+    )
+
+
+def load(path, engines_dir: Path = ENGINES) -> Config:
+    path = Path(path)
+    try:
+        text = path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        raise ConfigError(f'{path.name}: файл не найден') from None
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, 'problem_mark', None)
+        where = f' (строка {mark.line + 1})' if mark else ''
+        raise ConfigError(f'{path.name}: некорректный YAML{where}') from None
+    return parse(data, engines_dir)
+
+
+def github_output(cfg: Config) -> str:
+    """Значения для $GITHUB_OUTPUT; многострочные — через случайный разделитель."""
+    flat = {
+        'board': cfg.board,
+        'engine_name': cfg.engine.name,
+        'engine_provider': cfg.engine.provider,
+        'engine_model': cfg.engine.model,
+        'engine_reasoning': cfg.engine.reasoning,
+        'stages': ','.join(cfg.stages),
+        'humans': ','.join(cfg.humans),
+        'job_timeout_minutes': str(cfg.job_timeout_minutes),
+        **{k: str(v) for k, v in cfg.limits.items()},
+        'setup_hash': hashlib.sha256('\n'.join(cfg.setup).encode()).hexdigest()[:16],
+    }
+    lines = [f'{k}={v}' for k, v in flat.items()]
+    delim = 'FABRIC_' + secrets.token_hex(8)
+    script = '\n'.join(('set -euo pipefail', *cfg.setup))
+    lines += [f'setup_script<<{delim}', script, delim]
+    lines += [f'config_json<<{delim}', json.dumps(dataclasses.asdict(cfg), ensure_ascii=False), delim]
+    return '\n'.join(lines) + '\n'
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) not in (1, 2) or (len(argv) == 2 and argv[1] != '--github-output'):
+        print('usage: fabric_config.py PATH [--github-output]', file=sys.stderr)
+        return 2
+    try:
+        cfg = load(argv[0])
+    except ConfigError as exc:
+        print(f'::error::.fabric.yaml: {exc}', file=sys.stderr)
+        return 1
+    if len(argv) == 2:
+        sys.stdout.write(github_output(cfg))
+    else:
+        print(json.dumps(dataclasses.asdict(cfg), ensure_ascii=False, indent=1))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
