@@ -220,6 +220,15 @@ class Validate(unittest.TestCase):
         import design as d
         d.validate(self.doc('\n\n## Разработка через фабрику\n\nчерновик раздела README'), {'AC1': 'x'})
 
+    def test_arrows_inside_row_text(self):
+        import design as d
+        doc = self.doc().replace('AC1: критерий → решение → проверка',
+                                 'AC1: критерий → шаг 1 → шаг 2 → проверка')
+        d.validate(doc, {'AC1': 'x'})
+        for bad in ('AC1: критерий → решение', 'AC1: критерий →  → проверка'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(d.GateError, 'критерии'):
+                d.validate(self.doc().replace('AC1: критерий → решение → проверка', bad), {'AC1': 'x'})
+
     def test_missing_or_reordered_rejected(self):
         import design as d
         good = self.doc()
