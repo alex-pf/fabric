@@ -70,9 +70,11 @@ jobs:
       ISSUE: ${{ inputs.issue }}
       PRODUCT_REPO: ${{ github.repository }}
       PRODUCT_DIR: ${{ github.workspace }}/product
-      FABRIC_OUT: ${{ runner.temp }}/fabric-out
-      FABRIC_TOOLS: ${{ runner.tool_cache }}/fabric-tools
     steps:
+      - name: Paths
+        run: |
+          echo "FABRIC_OUT=$RUNNER_TEMP/fabric-out" >> "$GITHUB_ENV"
+          echo "FABRIC_TOOLS=$RUNNER_TOOL_CACHE/fabric-tools" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: product
@@ -133,8 +135,9 @@ jobs:
       ISSUE: ${{ inputs.issue }}
       PRODUCT_REPO: ${{ github.repository }}
       PRODUCT_DIR: ${{ github.workspace }}/product
-      FABRIC_OUT: ${{ runner.temp }}/fabric-out
     steps:
+      - name: Paths
+        run: echo "FABRIC_OUT=$RUNNER_TEMP/fabric-out" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: product
