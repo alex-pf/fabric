@@ -18,7 +18,8 @@ if [ -n "${FABRIC_FAKE_FILE:-}" ]; then
   printf 'fake change: %s\n' "$(head -c 200 "$FABRIC_PROMPT_FILE" | tr '\n' ' ')" > "$FABRIC_FAKE_FILE"
 fi
 if [ "${FABRIC_FAKE_COMMIT:-}" = 1 ]; then
-  git add -A -- . ':!.fabric-out' && git commit -qm "feat: fake change"
+  git add -A -- . ':!.fabric-out'
+  git diff --cached --quiet || git commit -qm "feat: fake change"
 fi
 mkdir -p .fabric-out
 default_result='{"status":"done"}'
