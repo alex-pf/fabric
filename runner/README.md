@@ -1,5 +1,7 @@
 # Раннер фабрики
 
+> **Legacy-путь.** Исполнение переезжает в GitHub Actions продукта со сменным движком агента: [ADR-0004](../docs/decisions/0004-actions-runner-engine-adapters.md). Этот VPS-раннер работает для продуктов, ещё не переключённых на Actions, и служит путём отката.
+
 Диспетчер доски продукта запускает Design, а затем Implementation → Quality Gates → Self-Review. Решения — [ADR-0002](../docs/decisions/0002-runner-infrastructure.md).
 
 Перед подключением проекта: [проверка прав GitHub и приватный канал Mattermost](../docs/onboarding-access.md).
