@@ -28,6 +28,70 @@ mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
 }
 """
 
+ITEMS_QUERY = """
+query($projectId: ID!, $after: String) {
+  node(id: $projectId) {
+    ... on ProjectV2 {
+      items(first: 50, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+          content {
+            ... on Issue { id number title url repository { name visibility owner { login } } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+# PR, ссылку на который нашёл issue (events CROSS_REFERENCE).
+LINKED_PR_QUERY = """
+query($issueId: ID!) {
+  node(id: $issueId) {
+    ... on Issue {
+      timelineItems(first: 20, itemTypes: [CROSS_REFERENCED_EVENT]) {
+        nodes {
+          ... on CrossReferencedEvent {
+            source { ... on PullRequest { number state url } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def status_of(item: dict) -> str:
+    return (item.get("fieldValueByName") or {}).get("name") or ""
+
+
+def fetch_items(gh, board: str) -> list:
+    """Все карточки-issue доски. Доска недоступна — исключение: тик должен падать громко."""
+    after, items = None, []
+    while True:
+        node = gh.graphql(ITEMS_QUERY, {"projectId": board, "after": after}).get("node")
+        if node is None:
+            raise BoardError(f"доска {board} недоступна: проверь доступ бота")
+        page = node["items"]
+        items.extend(it for it in page["nodes"] if (it.get("content") or {}).get("repository"))
+        if not page["pageInfo"]["hasNextPage"]:
+            return items
+        after = page["pageInfo"]["endCursor"]
+
+
+def linked_open_pr(gh, issue_node_id: str):
+    nodes = (gh.graphql(LINKED_PR_QUERY, {"issueId": issue_node_id}).get("node") or {}).get("timelineItems", {}).get("nodes", [])
+    for ev in nodes:
+        pr = (ev or {}).get("source") or {}
+        if pr and pr.get("state") == "OPEN":
+            return pr
+    return None
+
+
 # Колонка ревью называется по-разному на досках продуктов и фабрики.
 REVIEW = ('Need Review', 'In Review')
 

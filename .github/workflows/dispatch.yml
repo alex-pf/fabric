@@ -1,0 +1,59 @@
+# Диспетчер доски продукта (ADR-0004). Вызывается обёрткой продукта fabric-dispatch.yml по расписанию:
+#   uses: alex-pf/fabric/.github/workflows/dispatch.yml@<SHA>  with: {fabric_ref: <тот же SHA>}  secrets: inherit
+name: Fabric dispatch (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      fabric_ref:
+        description: Полный SHA fabric, тот же, что в uses обёртки
+        required: true
+        type: string
+      dry_run:
+        description: Только логировать решения
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    environment: fabric-agent
+    timeout-minutes: 10
+    concurrency:
+      group: fabric-dispatch-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Validate inputs
+        env:
+          FABRIC_REF: ${{ inputs.fabric_ref }}
+        run: '[[ "$FABRIC_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::fabric_ref: ожидался полный SHA"; exit 1; }'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: product
+          sparse-checkout: .fabric.yaml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alex-pf/fabric
+          ref: ${{ inputs.fabric_ref }}
+          path: fabric
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install --require-hashes -r fabric/runner/requirements.txt
+      - name: Tick
+        env:
+          PRODUCT_REPO: ${{ github.repository }}
+          PRODUCT_DIR: ${{ github.workspace }}/product
+          DRY_RUN: ${{ inputs.dry_run }}
+          FABRIC_BOT_TOKEN: ${{ secrets.FABRIC_BOT_TOKEN }}
+          MM_URL: ${{ secrets.MM_URL }}
+          MM_BOT_TOKEN: ${{ secrets.MM_BOT_TOKEN }}
+          MM_ALEX_USER_ID: ${{ secrets.MM_ALEX_USER_ID }}
+        run: python3 fabric/runner/dispatch.py
