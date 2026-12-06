@@ -42,6 +42,7 @@ PROTECTED = ('.github/', '.fabric.yaml', 'AGENTS.md')
 TITLE = re.compile(r'(feat|fix|refactor|test|docs|chore|perf|build|ci|style)(\([\w.-]+\))?!?: \S.{1,70}')
 BOT_EMAIL = {'pfbot13': '360754666+pfbot13@users.noreply.github.com'}
 LIMIT_TEXT = 60_000
+SETTLE_SEC = 10  # автоматизация доски («PR linked → In Progress») срабатывает одновременно с нашим переводом
 CHECK_TAIL = 80
 TRANSLIT = dict(zip('абвгдеёжзийклмнопрстуфхцчшщъыьэюя',
                     'a b v g d e e zh z i y k l m n o p r s t u f h ts ch sh sch _ y _ e yu ya'.split()))
@@ -369,7 +370,7 @@ def cmd_publish(gh=None) -> int:
         return 0
 
     issue = gh.rest('GET', f'/repos/{repo}/issues/{number}')
-    title = str(result.get('title') or '')
+    title = re.sub(rf'\s*\(#{number}\)\s*$', '', str(result.get('title') or '').strip())
     if not TITLE.fullmatch(title):
         title = f'feat: {issue["title"]}'[:80]
     title = f'{title} (#{number})'
@@ -386,7 +387,12 @@ def cmd_publish(gh=None) -> int:
     else:
         pr = gh.rest('POST', f'/repos/{repo}/pulls', {'title': title, 'body': body, 'head': branch, 'base': 'main'})
     item, _ = board.issue_item(gh, cfg.board, ctx.node_id)
-    column = board.move(gh, cfg.board, item, board.REVIEW)
+    for _ in range(3):
+        column = board.move(gh, cfg.board, item, board.REVIEW)
+        time.sleep(SETTLE_SEC)
+        if board.issue_item(gh, cfg.board, ctx.node_id)[1].lower() in {c.lower() for c in board.REVIEW}:
+            break
+        print('автоматизация доски перебила перевод карточки — повтор')
     print(f'PR #{pr["number"]}: {pr.get("html_url", "")}; карточка → {column}')
     return 0
 
