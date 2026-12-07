@@ -135,6 +135,7 @@ PR открыт `runner/install_product.py`. Существующие `.fabric.y
 - [ ] Environment `fabric-agent`, deployments только из `main`.
 - [ ] Секреты в нём: `FABRIC_BOT_TOKEN`, `LLM_API_KEY` (при необходимости `LLM_BASE_URL`; для подписки Codex — `CODEX_AUTH_JSON`; уведомления — `MM_URL`, `MM_BOT_TOKEN`, `MM_ALEX_USER_ID`).
 - [ ] Пока секретов нет, диспетчер пропускает тики без изменений.
+- [ ] Если в `stages` есть `design`: колонки доски `Design`, `Design Review`, `Design Approved` (добавить в поле Status, не пересоздавая его).
 
 Порядок эксплуатации: [docs/actions-runner.md](https://github.com/{FABRIC_REPO}/blob/main/docs/actions-runner.md).
 """

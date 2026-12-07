@@ -48,9 +48,13 @@ class Mattermost:
             return json.load(result)
 
     def notify(self, key, ident, problem):
+        return self.post(f'{key}:{ident}', f'{key}: нужен ответ человека.\n\n{problem[:10000]}\n\n'
+                         'Ответьте в этом треде или в issue.')
+
+    def post(self, marker, message):
+        """Личное сообщение владельцу, не больше одного на marker. Возвращает (channel, post id)."""
         bot = self.request('/users/me')['id']
         channel = self.request('/channels/direct', [bot, self.alex])['id']
-        marker = f'{key}:{ident}'
         # После сбоя между POST и записью состояния находим уже отправленный DM.
         page = 0
         while True:
@@ -63,7 +67,7 @@ class Mattermost:
                 break
             page += 1
         post = self.request('/posts', {'channel_id': channel, 'props': {'fabric_block': marker},
-                                       'message': f'{key}: нужен ответ человека.\n\n{problem[:10000]}\n\nОтветьте в этом треде или в issue.'})
+                                       'message': message})
         return channel, post['id']
 
     def reply(self, channel, root):
