@@ -52,6 +52,9 @@ def generate(skill, context, profile=None):
     """Один запрос без инструментов через адаптер API из профиля Design (#56)."""
     profile = profile or default_profile()
     api = profile['api']
+    if api == 'hermes-api':
+        from hermes_api import run
+        return run(profile['model'], instructions(skill), json.dumps(context, ensure_ascii=False))
     if api == 'openai':
         key = os.environ.get('OPENAI_KEY_FOR_DEVELOPER') or os.environ.get('LLM_API_KEY')
     else:

@@ -62,6 +62,7 @@ jobs:
         run: python3 fabric/runner/fabric_config.py product/.fabric.yaml --github-output >> "$GITHUB_OUTPUT"
 
   agent:
+    if: needs.config.outputs.engine_name != 'hermes-api'
     needs: config
     runs-on: ubuntu-24.04
     environment: fabric-agent
@@ -125,9 +126,138 @@ jobs:
           retention-days: 7
           include-hidden-files: true
 
+  remote-propose:
+    needs: config
+    if: needs.config.outputs.engine_name == 'hermes-api' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: fabric-hermes
+    outputs:
+      head: ${{ steps.bundle.outputs.head }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alex-pf/fabric
+          ref: ${{ inputs.fabric_ref }}
+          path: fabric
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install --require-hashes -r fabric/runner/requirements.txt
+      - name: Read public issue and allowed blobs at dispatch SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ inputs.issue }}
+        run: python3 -Es fabric/runner/remote_develop.py prepare
+      - name: Request proposal (no checkout tools on VPS)
+        env:
+          HERMES_API_URL: ${{ vars.HERMES_API_URL }}
+          HERMES_API_TOKEN: ${{ secrets.HERMES_API_TOKEN }}
+        run: python3 -Es fabric/runner/remote_develop.py infer
+      - id: bundle
+        env:
+          ISSUE: ${{ inputs.issue }}
+        run: python3 -Es fabric/runner/remote_develop.py bundle
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hermes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fabric-out
+          if-no-files-found: error
+          retention-days: 1
+
+  remote-check:
+    needs: [config, remote-propose]
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(needs.config.outputs.job_timeout_minutes) }}
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alex-pf/fabric
+          ref: ${{ inputs.fabric_ref }}
+          path: fabric
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install --require-hashes -r fabric/runner/requirements.txt
+      - name: Require immutable artifact ID before download
+        env:
+          ARTIFACT_ID: ${{ needs.remote-propose.outputs.artifact }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.remote-propose.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fabric-out
+      - name: Checkout the proposed commit
+        env:
+          HEAD_SHA: ${{ needs.remote-propose.outputs.head }}
+        run: python3 -Es fabric/runner/remote_develop.py checkout
+      - name: Product setup (clean VM, no Environment or shared cache)
+        working-directory: product
+        run: |
+          export FABRIC_TOOLS="$RUNNER_TEMP/fabric-tools"
+          mkdir -p "$FABRIC_TOOLS"
+          echo "FABRIC_TOOLS=$FABRIC_TOOLS" >> "$GITHUB_ENV"
+          python3 -Es ../fabric/runner/fabric_config.py .fabric.yaml --setup-script > "$RUNNER_TEMP/setup.sh"
+          bash "$RUNNER_TEMP/setup.sh"
+      - name: Product checks
+        run: python3 -Es fabric/runner/remote_develop.py check
+
+  remote-publish:
+    needs: [remote-propose, remote-check]
+    runs-on: ubuntu-24.04
+    environment: fabric-agent
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alex-pf/fabric
+          ref: ${{ inputs.fabric_ref }}
+          path: fabric
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install --require-hashes -r fabric/runner/requirements.txt
+      - name: Require immutable artifact ID before download
+        env:
+          ARTIFACT_ID: ${{ needs.remote-propose.outputs.artifact }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.remote-propose.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fabric-out
+      - name: Publish only the original checked bundle
+        env:
+          ISSUE: ${{ inputs.issue }}
+          HEAD_SHA: ${{ needs.remote-propose.outputs.head }}
+          FABRIC_BOT_TOKEN: ${{ secrets.FABRIC_BOT_TOKEN }}
+        run: python3 -Es fabric/runner/remote_develop.py publish
+
   publish:
     needs: [config, agent]
-    if: ${{ !cancelled() && needs.config.result == 'success' }}
+    if: ${{ !cancelled() && needs.config.result == 'success' && needs.config.outputs.engine_name != 'hermes-api' }}
     runs-on: ubuntu-24.04
     environment: fabric-agent
     timeout-minutes: 10
