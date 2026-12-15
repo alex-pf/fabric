@@ -28,7 +28,7 @@ LIMIT_DEFAULTS = {
     'quota_backoff_minutes': 30,
 }
 LIMIT_MIN = {'fix_rounds': 0}  # остальные лимиты — строго положительные
-DESIGN_APIS = ('openai', 'anthropic-messages', 'openai-compatible')
+DESIGN_APIS = ('openai', 'anthropic-messages', 'openai-compatible', 'hermes-api')
 DESIGN_DEFAULT = {'api': 'openai', 'model': 'gpt-6.2-sol', 'base_url': '', 'max_completion_tokens': 8192}
 HTTPS = re.compile(r'https://[A-Za-z0-9.-]+(?::\d+)?(?:/[A-Za-z0-9._~/-]*)?')
 JOB_MARGIN_MINUTES = 15  # запас джобы сверх таймаута движка: setup, проверки, публикация
@@ -47,6 +47,7 @@ class Engine:
     model: str
     provider: str = ''
     reasoning: str = ''
+    files: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -101,11 +102,21 @@ def parse(data, engines_dir: Path = ENGINES) -> Config:
                    {'setup', 'limits', 'design'})
     if type(top['version']) is not int or top['version'] != 1:
         raise ConfigError('version: поддерживается только 1')
-    eng = _mapping(top['engine'], 'engine', {'name', 'model'}, {'provider', 'reasoning'})
+    eng = _mapping(top['engine'], 'engine', {'name', 'model'}, {'provider', 'reasoning', 'files'})
     name = _text(eng['name'], 'engine.name', NAME)
-    if not (engines_dir / name / 'run.sh').is_file():
+    files = ()
+    if name == 'hermes-api':  # отдельная джоба, а не CLI внутри продукта
+        if 'provider' in eng or 'reasoning' in eng:
+            raise ConfigError('engine: hermes-api использует только выделенный openai-codex')
+        files = _texts(eng.get('files'), 'engine.files', allow_empty=False,
+                       pattern=re.compile(r'(?:lib|src|test|tests|docs)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:dart|py|js|ts|tsx|md|txt)'))
+        if len(files) > 24 or any(len(f) > 240 or f.endswith('/AGENTS.md') for f in files):
+            raise ConfigError('engine.files: превышен лимит или служебный файл')
+    elif 'files' in eng:
+        raise ConfigError('engine.files: только для hermes-api')
+    elif not (engines_dir / name / 'run.sh').is_file():
         raise ConfigError(f'engine.name: нет адаптера engines/{name}/run.sh')
-    engine = Engine(name=name, model=_text(eng['model'], 'engine.model'),
+    engine = Engine(name=name, files=files, model=_text(eng['model'], 'engine.model'),
                     provider=_text(eng['provider'], 'engine.provider') if 'provider' in eng else '',
                     reasoning=_text(eng['reasoning'], 'engine.reasoning') if 'reasoning' in eng else '')
     stages = _texts(top['stages'], 'stages', allow_empty=False)
@@ -124,6 +135,8 @@ def parse(data, engines_dir: Path = ENGINES) -> Config:
         if raw['api'] not in DESIGN_APIS:
             raise ConfigError(f'design.api: доступны {", ".join(DESIGN_APIS)}')
         design.update(api=raw['api'], model=_text(raw['model'], 'design.model'), base_url='')
+        if raw['api'] == 'hermes-api' and 'base_url' in raw:
+            raise ConfigError('design.base_url: для hermes-api адрес задаёт только Environment')
         if 'base_url' in raw:
             design['base_url'] = _text(raw['base_url'], 'design.base_url', HTTPS).rstrip('/')
         elif raw['api'] == 'openai-compatible':

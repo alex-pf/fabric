@@ -235,11 +235,13 @@ def design_profile(api, sha):
     return default_profile() if profile == default_profile() else profile
 
 
-GENERATION_ID = {'openai': r'chatcmpl-[A-Za-z0-9_-]{1,200}', 'anthropic-messages': r'msg_[A-Za-z0-9_-]{1,200}',
+GENERATION_ID = {'hermes-api': r'run_[a-f0-9]{32}', 'openai': r'chatcmpl-[A-Za-z0-9_-]{1,200}', 'anthropic-messages': r'msg_[A-Za-z0-9_-]{1,200}',
                  'openai-compatible': r'[A-Za-z0-9_.:-]{1,200}'}
 
 
 def provider_label(profile):
+    if profile['api'] == 'hermes-api':
+        return 'Hermes API / Codex'
     if profile['api'] == 'openai':
         return 'OpenAI API'
     host = urlsplit(profile['base_url'] or 'https://api.anthropic.com').hostname
@@ -249,12 +251,17 @@ def provider_label(profile):
 CLARIFICATION = '<!-- fabric:design-clarification '
 
 
-def verify_workflow(api, sha):
+def verify_workflow(api, sha, *, hermes=False):
     template = (ROOT / 'templates/g1/fabric-design.yml').read_bytes()
     entry = api('GET', f'{BASE}/contents/{WORKFLOW}?ref={sha}')
     if entry['type'] == 'file' and entry['encoding'] == 'base64':
         actual = base64.b64decode(entry['content'])
         pattern = re.escape(template).replace(b'FABRIC_COMMIT_SHA', b'[a-f0-9]{40}')
+        # Побайтовый шаблон до #57; нормализуем только единственный закреплённый ref.
+        normalized, count = re.subn(rb'(?m)^          ref: [a-f0-9]{40}$', b'          ref: FABRIC_COMMIT_SHA', actual)
+        if (not hermes and count == 1 and hashlib.sha256(normalized).hexdigest() ==
+                '79ae1d26641a71c39d23cfd18f6d8cdf2842d356e971d53b90ad0b59cb0b77ee'):
+            return
         if re.fullmatch(pattern, actual):
             return
     raise GateError('workflow G1 не совпадает с шаблоном или SHA Fabric не закреплён')
@@ -314,7 +321,8 @@ def ensure(api, item, wait=None, *, sha=None):
     if repo != REPO or item['content']['repository'].get('visibility') != 'PUBLIC' or not re.fullmatch('[1-9][0-9]*', num):
         raise GateError('Design доступен только для публичных задач G1')
     base, sha = BASE, sha or main_sha(api)
-    verify_workflow(api, sha)
+    profile = design_profile(api, sha)
+    verify_workflow(api, sha, hermes=profile['api'] == 'hermes-api')
     version, ctx, comments = collect(api, num, sha)
     criteria = ctx['критерии']
     if not criteria:
@@ -329,7 +337,6 @@ def ensure(api, item, wait=None, *, sha=None):
                 question(api, base, num, 'Уточните публичную часть ответа: ' + wait['problem'].splitlines()[0][8:])
             comments.append(publish(api, base, num, mark + public[1].strip()))
             version, ctx, comments = collect(api, num, sha)
-    profile = design_profile(api, sha)
     model, generation, usage, doc = remote_result(api, num, version, sha, comments, profile)
     if main_sha(api) != sha or collect(api, num, sha)[0] != version:
         raise GateError('контекст изменился; нужен новый Design')
