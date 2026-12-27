@@ -1,6 +1,7 @@
 """Develop без shell у модели: явные blobs на одном SHA → ограниченная замена → git tree."""
 import base64
 import dataclasses
+from datetime import datetime
 import json
 import os
 import re
@@ -170,6 +171,30 @@ def check_report(product, cfg):
     return 0 if ok else 1
 
 
+def read_report(raw, head, files):
+    """Диагностика приходит с VM продукта. Статус job передаёт отдельно Actions."""
+    try:
+        if len(raw) > 100_000:
+            raise ValueError
+        report = json.loads(base64.b64decode(raw, validate=True))
+        if report['head'] != head or not isinstance(report['log'], str) or len(report['log']) > 3000:
+            raise ValueError
+        coverage = report.get('lcov')
+        if coverage is not None:
+            if not isinstance(coverage, dict) or coverage.keys() - set(files):
+                raise ValueError
+            for counts in coverage.values():
+                if (not isinstance(counts, dict) or counts.keys() != {'lines', 'hit'}
+                        or any(type(n) is not int for n in counts.values())
+                        or not 0 <= counts['hit'] <= counts['lines'] <= 5_000_000 or not counts['lines']):
+                    raise ValueError
+        if 'at' in report and datetime.fromisoformat(report['at']).tzinfo is None:
+            raise ValueError
+        return report
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise GateError('неверный отчёт проверок') from None
+
+
 def publish_team(product, out, cfg, repo, sha, number, run):
     env = os.environ
     gh = GitHub(env['FABRIC_BOT_TOKEN'])
@@ -189,20 +214,23 @@ def publish_team(product, out, cfg, repo, sha, number, run):
     if state['phase'] == 'check':
         # Берём статус от Actions. Вывод продукта не определяет ни успех, ни SHA, ни пути публикации.
         status = env['CHECK_RESULT']
-        report = json.loads(base64.b64decode(env['CHECK_REPORT'], validate=True))
-        if head == base or status not in ('success', 'failure') or report['head'] != head:
+        report = read_report(env['CHECK_REPORT'], head, cfg.engine.files)
+        if head == base or status not in ('success', 'failure'):
             raise GateError('нет результата проверок для кандидата')
         team.checked(state, status == 'success', str(report['log']))
         state['checks'].update(head=head, lcov=report.get('lcov'))
-        sample = {k: report.get(k) for k in ('seconds', 'cpu_s', 'rss_kib')}
+        sample = {k: report.get(k) for k in ('seconds', 'cpu_s', 'rss_kib', 'at')}
         meta['events'].append(metrics.event(f'checks-{run}', 'checks', **sample))
     elif env['CHECK_RESULT'] != 'skipped':
         raise GateError('неожиданный результат проверок')
-    agent_stage.comment(gh, repo, number, metrics.marker(meta['events']))
+    if meta['events']:
+        agent_stage.comment(gh, repo, number, metrics.marker(meta['events']))
     if state['phase'] == 'accepted':
         if (head != base or state['checks']['head'] != head or not state['checks']['ok']
                 or not state['coverage']['covered']):
             raise GateError('лид не может принять непроверенный SHA')
+        # После сбоя REST повторяем только поиск/запись PR, без повторного вызова ролей.
+        agent_stage.comment(gh, repo, number, delivery.record(state))
         delivery.publish_pr(gh, repo, ctx['issue'], state)
     body = delivery.record(state, agent_stage.neutralize(meta['question'], 2000))
     if head != base:

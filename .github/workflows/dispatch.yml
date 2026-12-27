@@ -51,6 +51,7 @@ jobs:
       - run: pip install --require-hashes -r fabric/runner/requirements.txt
       - name: Tick
         env:
+          FABRIC_REF: ${{ inputs.fabric_ref }}
           PRODUCT_REPO: ${{ github.repository }}
           PRODUCT_DIR: ${{ github.workspace }}/product
           DASHBOARD_TOKEN: ${{ github.token }}

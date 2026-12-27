@@ -139,6 +139,28 @@ class Bugs(unittest.TestCase):
             self.reader.rest.return_value = [data]
             self.assertIn('BUG RATE — н/д', self.report())
 
+    def test_repeated_full_page_is_incomplete_not_zero(self):
+        first = [bug(n, None) for n in range(100, 200)]
+        self.reader.rest.side_effect = [first, first, []]
+        self.assertIn('BUG RATE — н/д', self.report())
+
+    def test_missing_history_must_not_look_like_a_complete_spend_total(self):
+        self.gh.say(1, 'pfbot13', metrics.marker([metrics.event('first', 'tester', usage={'cost_usd':1})]))
+        for failure in [GitHubError(503, 'unavailable'), [dict(user=dict(login='pfbot13'), body=metrics.PREFIX+'bad')]]:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp)/'summary'
+                (Path(tmp)/'.fabric.yaml').write_text(yaml.safe_dump(dict(CONFIG, trusted_authors=['alex-pf'])))
+                env = dict(PRODUCT_REPO=REPO, PRODUCT_DIR=tmp, FABRIC_BOT_TOKEN='writer',
+                           DASHBOARD_TOKEN='reader', GITHUB_STEP_SUMMARY=str(output), DRY_RUN='true')
+                with patch.dict(os.environ, env, clear=True), patch.object(dispatch, 'GitHub',
+                        side_effect=lambda token: {'writer': self.gh, 'reader': self.reader}[token]), \
+                        patch.object(self.gh, 'paged', side_effect=[self.gh.comments[1], failure, [], [], []]):
+                    dispatch.main()
+                summary = output.read_text()
+                self.assertIn('0 / 4 = 0', summary)
+                self.assertIn('Затраты, время и ресурсы — н/д', summary)
+                self.assertNotIn('| Всего |', summary)
+
     def test_minimal_permissions_on_both_sides(self):
         root = Path(__file__).resolve().parents[2]
         for path in (root/'.github/workflows/dispatch.yml', root/'runner/templates/product/fabric-dispatch.yml'):

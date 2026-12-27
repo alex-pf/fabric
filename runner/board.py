@@ -1,5 +1,6 @@
 """Карточки доски Projects v2: общий код диспетчера и этапов (ADR-0004)."""
 from __future__ import annotations
+import re
 
 ITEM_QUERY = """
 query($issueId: ID!) {
@@ -57,7 +58,11 @@ query($issueId: ID!) {
       timelineItems(first: 20, itemTypes: [CROSS_REFERENCED_EVENT]) {
         nodes {
           ... on CrossReferencedEvent {
-            source { ... on PullRequest { number state url } }
+            source { ... on PullRequest {
+              number state url baseRefName headRefName headRefOid author { login }
+              repository { nameWithOwner } headRepository { nameWithOwner }
+              closingIssuesReferences(first: 2) { nodes { number repository { nameWithOwner } } }
+            } }
           }
         }
       }
@@ -105,13 +110,23 @@ def fetch_items(gh, board: str) -> list:
     return fetch_snapshot(gh, board)[0]
 
 
-def linked_open_pr(gh, issue_node_id: str):
+def closes_only(pr, repo, number):
+    links = pr['closingIssuesReferences']['nodes']
+    return (len(links) == 1 and links[0]['number'] == number
+            and links[0]['repository']['nameWithOwner'] == repo)
+
+
+def linked_open_pr(gh, issue_node_id: str, repo: str, number: int, bot: str):
     nodes = (gh.graphql(LINKED_PR_QUERY, {"issueId": issue_node_id}).get("node") or {}).get("timelineItems", {}).get("nodes", [])
+    matches = {}
     for ev in nodes:
         pr = (ev or {}).get("source") or {}
-        if pr and pr.get("state") == "OPEN":
-            return pr
-    return None
+        if (pr.get("state") == "OPEN" and (pr.get('author') or {}).get('login') == bot
+                and pr['repository']['nameWithOwner'] == (pr['headRepository'] or {}).get('nameWithOwner') == repo
+                and pr['baseRefName'] == 'main' and re.fullmatch(rf'feature/{number}-[a-z0-9][a-z0-9-]{{0,59}}', pr['headRefName'])
+                and re.fullmatch('[a-f0-9]{40}', pr['headRefOid']) and closes_only(pr, repo, number)):
+            matches[pr['number']] = pr
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 # Колонка ревью называется по-разному на досках продуктов и фабрики.

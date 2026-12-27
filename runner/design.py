@@ -44,7 +44,16 @@ def reservation(version):
     return f'<!-- fabric:design-dispatch {version} -->'
 
 
+def check_history(comments, bot):
+    # GitHub сохраняет исходного автора, даже если его комментарий изменил модератор.
+    for comment in comments:
+        if (comment['user']['login'] == bot and comment['body'].lstrip().startswith('<!-- fabric:')
+                and comment.get('created_at') != comment.get('updated_at')):
+            raise GateError('служебный комментарий изменён, нужна сверка истории')
+
+
 def dispatch_record(comments, version):
+    check_history(comments, 'pfbot13')
     bodies = [c['body'] for c in comments if c['user']['login'] == 'pfbot13']
     reserved = bodies.count(reservation(version))
     grants = [int(m[1]) for body in bodies if (m := re.fullmatch(rf'<!-- fabric:design-run {version} ([1-9][0-9]*) -->', body))]
@@ -141,7 +150,7 @@ def run_result(api, run, num, version, sha, profile=None):
         expected['profile'] = profile
     model, generation, usage, doc = receipt(result, expected, profile)
     if isinstance(result.get('sample'), dict):
-        usage['sample'] = {k: result['sample'].get(k) for k in ('seconds', 'cpu_s', 'rss_kib')}
+        usage['sample'] = {k: result['sample'].get(k) for k in ('seconds', 'cpu_s', 'rss_kib', 'at')}
     if 'cost_usd' in result['usage']:
         usage['cost_usd'] = result['usage']['cost_usd']
     return model, generation, usage, doc
@@ -282,6 +291,10 @@ def verify_workflow(api, sha, *, hermes=False):
     entry = api('GET', f'{BASE}/contents/{WORKFLOW}?ref={sha}')
     if entry['type'] == 'file' and entry['encoding'] == 'base64':
         actual = base64.b64decode(entry['content'])
+        pin = os.environ.get('FABRIC_REF')
+        if pin and (not re.fullmatch('[a-f0-9]{40}', pin)
+                    or actual != template.replace(b'FABRIC_COMMIT_SHA', pin.encode())):
+            raise GateError('workflow Design не совпадает с версией диспетчера Fabric')
         pattern = re.escape(template).replace(b'FABRIC_COMMIT_SHA', b'[a-f0-9]{40}')
         # Побайтовый шаблон до #57; нормализуем только единственный закреплённый ref.
         normalized, count = re.subn(rb'(?m)^          ref: [a-f0-9]{40}$', b'          ref: FABRIC_COMMIT_SHA', actual)
@@ -333,8 +346,8 @@ def collect(api, num, sha, *, load=False):
     context = {'задача': key, 'заголовок': issue['title'], 'постановка': issue['body'], 'критерии': criteria,
                'обсуждение': discussion,
                'источники': {p: f['sha'] for p, f in files.items()}}
-    if cfg:
-        labels = {v.casefold() for v in (cfg.delivery or {}).get('visual_labels', ('ui', 'ux', 'visual'))}
+    if cfg and cfg.delivery:
+        labels = {v.casefold() for v in cfg.delivery['visual_labels']}
         context['визуальная'] = (any(label['name'].casefold() in labels
                                       for label in issue.get('labels', []))
                                 or bool(re.search(r'(?i)\b(ui|ux|экран\w*|интерфейс\w*|макет\w*|виджет\w*|кнопк\w*)\b',

@@ -9,10 +9,20 @@ import socket
 from urllib.parse import urlsplit
 import zipfile
 
+import board
 import design
 
 MAX_PAGE = 1024**2
 WORKFLOW = '.github/workflows/preview.yml'
+CLOSING_QUERY = """
+query($pr: Int!) {
+  repository(owner: "alex-pf", name: "g1") {
+    pullRequest(number: $pr) {
+      closingIssuesReferences(first: 2) { nodes { number state repository { nameWithOwner } } }
+    }
+  }
+}
+"""
 
 
 def fetch(url):
@@ -117,10 +127,16 @@ def verified(gh, state, expected):
 
 
 def current_pr(gh, repo, number, state, bot):
+    if repo == design.REPO:
+        pull = gh.graphql(CLOSING_QUERY, {'pr':state['pr']})['repository']['pullRequest']
+        if (not pull or not board.closes_only(pull, repo, number)
+                or pull['closingIssuesReferences']['nodes'][0]['state'] != 'OPEN'):
+            return False
     pr = gh.rest('GET', f'/repos/{repo}/pulls/{state["pr"]}')
     head = pr['head']
     return (pr.get('number') == state['pr']
             and pr['state'] == 'open' and pr['user']['login'] == bot and pr['base']['ref'] == 'main'
+            and (repo != design.REPO or pr['base']['sha'] == state['main'])
             and head['ref'] == f'feature/{number}-delivery' and head['sha'] == state['head']
             and (head['repo'] or {}).get('full_name') == repo)
 

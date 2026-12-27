@@ -95,6 +95,15 @@ class EngineRun(unittest.TestCase):
                      'FABRIC_REASONING', 'FABRIC_TIMEOUT_SEC'):
             self.assertIn(name, names)
 
+    def test_adapter_only_receives_own_login_and_no_actions_command_files(self):
+        names = ('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY')
+        env = dict.fromkeys(names, 'fixture')
+        env.update(CODEX_AUTH_JSON='fixture-json', LLM_API_KEY='fixture-key')
+        for adapter, allowed in [('hermes', 'LLM_API_KEY'), ('codex', 'CODEX_AUTH_JSON')]:
+            with self.subTest(adapter=adapter):
+                actual = engine.engine_env(config(adapter), self.work/'prompt', self.work, 1, env)
+                self.assertEqual(set(actual) & set(env), {allowed})
+
     def test_missing_adapter(self):
         result = engine.run(config(), 'p', self.work, env=self.env, engines_dir=Path(self.tmp.name))
         self.assertEqual((result.status, result.exit_code), (engine.ERROR, 127))

@@ -68,6 +68,28 @@ class Discussion(unittest.TestCase):
     def collect(self):
         return design.collect(self.api, '1', 'a'*40)
 
+    def test_existing_g1_worker_rebuilds_same_version_without_delivery(self):
+        # b76f209 hashes exactly these fields on the current Kimi contract.
+        old = dict(CONFIG, humans=['owner'], design=dict(api='anthropic-messages', model='kimi-k2-thinking'))
+        del old['delivery']
+        with patch.object(design, 'product_config', return_value=fc.parse(old)):
+            version, _, _ = self.collect()
+        data = {'задача': 'alex-pf/g1#1', 'заголовок': 'Task', 'постановка': self.issue['body'],
+                'критерии': {'AC1':'работает'}, 'обсуждение': [], 'источники': {}}
+        self.assertEqual(version, design.digest(['hosted-design-v4', fc.parse(old).design, 'a'*40,
+                                                 design.SKILL.read_text(), data]))
+
+    def test_edited_bot_grant_cannot_authorize_spending(self):
+        import delivery
+        grant = dict(id=2, user=dict(login='pfbot13'), created_at='t1', updated_at='t2',
+                     body='<!-- fabric:dispatch 111 timestamp -->\n<!-- fabric:grant 1 -->')
+        doc = dict(id=1, user=dict(login='pfbot13'), body='<!-- fabric:design:v3 '+'c'*64+' -->\ntext')
+        with self.assertRaises(design.GateError):
+            delivery.authorized([doc, grant], 'pfbot13', 111)
+        grant['body'] = '<!-- fabric:design-run ' + 'c'*64 + ' 111 -->'
+        with self.assertRaises(design.GateError):
+            design.dispatch_record([dict(doc, body=design.reservation('c'*64)), grant], 'c'*64)
+
     def test_author_reply_and_visual_task_in_context(self):
         self.issue['user']['login'] = 'stranger'
         with self.assertRaises(design.GateError):
@@ -166,6 +188,21 @@ class Team(unittest.TestCase):
             with self.assertRaises(design.GateError):
                 self.step([verdict])
 
+    def test_repair_after_limit_allows_unchanged_files_and_new_checks(self):
+        state = self.step(self.responses)['state']
+        self.team.checked(state, False, 'broken test')
+        self.assertTrue(self.step([], fix_rounds=0)['question'])
+        result = self.step([dict(replace={}), dict(replace={}),
+                            dict(replace={'tests/test_a.py':'fixed test'})], fix_rounds=0)
+        self.assertEqual(result['state']['phase'], 'check')
+
+    def test_generation_cannot_be_reused_after_pause(self):
+        first = self.step([self.plan, dict(question='нужна помощь')])
+        self.context['used'] = [e['id'] for e in first['events']]
+        self.calls.clear()
+        with self.assertRaises(design.GateError):
+            self.step(self.responses[1:])
+
 
 class Preview(unittest.TestCase):
     def test_requires_available_page_and_json_at_exact_head(self):
@@ -219,6 +256,45 @@ class Timer(unittest.TestCase):
     def move(self, status):
         self.item['fieldValueByName']['name'] = status
 
+    def test_first_failed_run_observes_cooldown(self):
+        from test_dispatch import ago
+        self.move('In Progress')
+        self.gh.say(7, 'pfbot13', '<!-- fabric:design:v3 ' + 'c'*64 + ' -->\nСтатус: готово')
+        self.gh.say(7, 'pfbot13', f'<!-- fabric:dispatch 555 {ago(1)} -->\n<!-- fabric:grant 1001 -->')
+        self.gh.runs[555] = 'completed:failure'
+        self.tick()
+        self.assertFalse(self.gh.dispatched or self.gh.posted)
+
+    def test_closed_task_never_starts_design(self):
+        self.item['content']['state'] = 'CLOSED'
+        self.tick()
+        self.hook.assert_not_called()
+        self.assertFalse(self.gh.moves)
+
+    def test_design_approval_withdrawn_before_dispatch(self):
+        self.move('Design Approved')
+        self.gh.say(7, 'pfbot13', '<!-- fabric:design:v3 ' + 'c'*64 + ' -->\nСтатус: готово')
+        with patch('board.issue_item', return_value=(self.item['id'], 'Design Review')):
+            self.tick()
+        self.assertFalse(self.gh.dispatched or self.gh.moves)
+
+    def test_lost_agent_dispatch_response_parks_without_launching_second_card(self):
+        self.move('Design Approved')
+        self.gh.card(8, 'Design Approved')
+        self.gh.items[1]['content']['author'] = dict(login='owner')
+        for number in [7, 8]:
+            self.gh.say(number, 'pfbot13', '<!-- fabric:design:v3 ' + 'c'*64 + ' -->\nСтатус: готово')
+        original = self.gh.rest
+        def lost(method, path, payload=None):
+            result = original(method, path, payload)
+            if path.endswith('/dispatches'):
+                raise TimeoutError
+            return result
+        with patch.object(self.gh, 'rest', side_effect=lost):
+            self.tick()
+        self.assertEqual(self.gh.dispatched, ['7'])
+        self.assertTrue(self.gh.comments[7][-1]['body'].startswith(self.dp.MARK_HUMAN))
+
     def test_untrusted_or_missing_author_skipped_before_design(self):
         for author in [None, dict(login='stranger')]:
             self.item['content']['author'] = author
@@ -253,7 +329,8 @@ class Timer(unittest.TestCase):
         self.gh.say(7, 'pfbot13', '<!-- fabric:dispatch 555 2026-02-01T10:00:00Z -->')
         state = dict(phase='preview', run=555, head='a'*40, pr=8)
         self.gh.say(7, 'pfbot13', delivery.record(state))
-        with patch('preview.ready', side_effect=[None, 'https://test.example.org/7/']):
+        with patch.object(self.dp.Dispatcher, 'current_candidate', return_value=True), \
+                patch('preview.ready', side_effect=[None, 'https://test.example.org/7/']):
             self.tick()
             self.assertEqual((self.gh.moves, self.gh.dispatched), ([], []))
             self.tick()
@@ -300,9 +377,10 @@ class Timer(unittest.TestCase):
     def test_approved_merges_only_head_that_passed_preview(self):
         import delivery
         self.move('Approved')
-        state = dict(phase='preview', run=555, head='b'*40, pr=8)
+        state = dict(phase='preview', run=555, head='b'*40, pr=8, review_url='https://test.example.org/7/')
         self.gh.say(7, 'pfbot13', delivery.record(state))
-        with patch('preview.ready', side_effect=[None, 'https://test.example.org/7/']), \
+        with patch.object(self.dp.Dispatcher, 'current_candidate', return_value=True), \
+                patch('preview.ready', side_effect=[None, 'https://test.example.org/7/']), \
                 patch.object(self.gh, 'rest', wraps=self.gh.rest) as rest:
             self.tick()
             self.assertEqual(self.gh.merged, [])
@@ -335,7 +413,7 @@ class DesignActions(unittest.TestCase):
                                  html_url=f'https://github.com/alex-pf/g1/issues/7#issuecomment-{ident}'))
             return comments[-1]
         usage = dict(prompt_tokens=5, completion_tokens=1, total_tokens=6,
-                     sample={'seconds':2.5, 'cpu_s':0.1, 'rss_kib':12})
+                     sample={'seconds':2.5, 'cpu_s':0.1, 'rss_kib':12, 'at':'2026-03-01T23:59:55+00:00'})
         answer = ('model', 'chatcmpl-question', usage, 'Вопрос: какой цвет?')
         done = ('model', 'chatcmpl-complete', usage, test_design.Validate().doc())
         with patch.object(design, 'main_sha', return_value='a'*40), \
@@ -352,6 +430,7 @@ class DesignActions(unittest.TestCase):
             self.assertEqual(first, design.ensure(api, item, issue_only=True))
         events = metrics.read(comments, 'pfbot13', 7)
         self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]['at'], '2026-03-01T23:59:55+00:00')
         self.assertEqual(metrics.totals(events)['seconds'], 5.0)
         self.assertEqual(metrics.totals(events)['output'], 2)
 

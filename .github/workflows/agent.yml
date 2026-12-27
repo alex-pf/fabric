@@ -100,9 +100,9 @@ jobs:
         run: python3 fabric/runner/agent_stage.py prepare
       - name: Generate CLI proposal without product setup or checks
         env:
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_API_KEY: ${{ (needs.config.outputs.engine_name != 'codex' || !secrets.CODEX_AUTH_JSON) && secrets.LLM_API_KEY || '' }}
           LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
-          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+          CODEX_AUTH_JSON: ${{ needs.config.outputs.engine_name == 'codex' && secrets.CODEX_AUTH_JSON || '' }}
         run: python3 fabric/runner/agent_stage.py propose
       - name: Bundle result
         if: ${{ !cancelled() }}

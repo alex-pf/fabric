@@ -60,3 +60,11 @@ class Dashboard(unittest.TestCase):
             result = hosted_design.infer(({'attempt':1}, {}))
         self.assertGreater(result['sample']['seconds'], 0)
         self.assertGreater(result['sample']['rss_kib'], 0)
+        self.assertTrue(result['sample']['at'].endswith('+00:00'))
+
+    def test_malformed_or_conflicting_ledger_does_not_silently_disappear(self):
+        row = self.event()
+        for other in [dict(row, usd=10), dict(row, at='not-a-date'), dict(row, role='other')]:
+            comments = [dict(user=dict(login='pfbot13'), body=metrics.marker([row, other]))]
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                metrics.read(comments, 'pfbot13', 42)

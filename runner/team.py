@@ -70,6 +70,7 @@ def execute(cfg, context, run):
     tests = [f for f in files if f.startswith(('test/', 'tests/'))]
     code = [f for f in files if f not in tests]
     result = dict(state=state, replace={}, events=[], question='')
+    used = set(context.get('used', ()))
     model = cfg.engine.model
 
     def ask(role, **details):
@@ -81,8 +82,9 @@ def execute(cfg, context, run):
         with metrics.measure() as sample:
             answer = run(model, RULES + PROMPTS[role], source)
         generation = answer['generation']
-        if any(e['id'] == generation for e in result['events']):
+        if generation in used:
             raise GateError('повторно использован запуск роли')
+        used.add(generation)
         result['events'].append(metrics.event(generation, role, model=model, usage=answer.get('usage'),
                                               prices=cfg.delivery['prices'], **sample))
         try:
@@ -98,6 +100,8 @@ def execute(cfg, context, run):
 
     while True:
         phase = state['phase']
+        if phase == 'accepted':
+            return result
         if phase == 'plan':
             limit = cfg.delivery['max_tasks']
             reply = ask('lead-plan', writable=code, max_tasks=limit)
@@ -151,7 +155,7 @@ def execute(cfg, context, run):
         elif phase in ('repair', 'repair-tests'):
             if state['round'] >= cfg.limits['fix_rounds']:
                 result['question'] = 'Лимит исправлений исчерпан. Как продолжить? ' + state['feedback'][:1000]
-                state.update(round=0, phase='tests' if phase == 'repair-tests' else 'implement', index=0)
+                state.update(round=1, phase='tests' if phase == 'repair-tests' else 'implement', index=0)
                 return result
             state.update(round=state['round'] + 1, index=0, phase='tests' if phase == 'repair-tests' else 'implement')
         else:

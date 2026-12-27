@@ -57,7 +57,12 @@ def classify(code: int, log: str) -> str:
 
 
 def engine_env(cfg, prompt_file: Path, workdir: Path, timeout_sec: int, base_env) -> dict:
-    env = {k: v for k, v in base_env.items() if k not in FORBIDDEN_ENV}
+    commands = {'GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY'}
+    env = {k: v for k, v in base_env.items() if k not in FORBIDDEN_ENV and k not in commands}
+    if cfg.engine.name != 'codex':
+        env.pop('CODEX_AUTH_JSON', None)
+    elif env.get('CODEX_AUTH_JSON'):
+        env.pop('LLM_API_KEY', None)
     env.update(FABRIC_PROMPT_FILE=str(prompt_file), FABRIC_WORKDIR=str(workdir),
                FABRIC_MODEL=cfg.engine.model, FABRIC_PROVIDER=cfg.engine.provider,
                FABRIC_REASONING=cfg.engine.reasoning, FABRIC_TIMEOUT_SEC=str(timeout_sec))

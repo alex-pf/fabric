@@ -29,6 +29,7 @@ def checkpoint(body):
 
 
 def authorized(comments, bot, run):
+    design.check_history(comments, bot)
     grant, state, design_id = None, {}, 0
     for comment in sorted(comments, key=lambda c: c['id']):
         if comment['user']['login'] != bot:
@@ -55,7 +56,7 @@ def context(gh, repo, number, run, cfg, sha):
     if repo != design.REPO:
         raise GateError('Design подключён только для G1')
     try:
-        issue = agent_stage.issue_context(gh, repo, number, cfg)
+        issue = agent_stage.issue_context(gh, repo, number, cfg, comments=comments)
     except agent_stage.StageError as exc:
         raise GateError(str(exc)) from None
     if issue.question and not issue.answer:
@@ -71,7 +72,9 @@ def context(gh, repo, number, run, cfg, sha):
             raise GateError('устаревший дизайн')
         criteria = ctx['критерии']
         design.validate(issue.design.split('\n\n', 1)[-1], criteria, visual=ctx.get('визуальная', False))
-    return dict(issue=dataclasses.asdict(issue), design_id=ident, criteria=criteria, state=state,
+    import metrics
+    used = [row['id'] for row in metrics.read(comments, agent_stage.bot_login(), number)]
+    return dict(issue=dataclasses.asdict(issue), design_id=ident, criteria=criteria, state=state, used=used,
                 fingerprint=fingerprint, main=sha, base_sha=state.get('head', sha))
 
 

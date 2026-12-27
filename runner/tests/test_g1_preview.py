@@ -11,6 +11,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import delivery
+import board
 import design
 import dispatch
 import fabric_config
@@ -30,12 +31,19 @@ class G1(unittest.TestCase):
         self.cfg = fabric_config.load(design.ROOT/'templates/g1/fabric.yaml')
         self.gh.card(7, 'In Progress')
         self.gh.runs[555] = 'completed:success'
-        self.gh.say(7, 'pfbot13', '<!-- fabric:dispatch 555 2026-02-01T10:00:00Z -->')
+        self.doc = '<!-- fabric:design:v3 ' + 'c'*64 + ' -->\nСтатус: готово'
+        self.issue = dict(state='open', title='Task', body='AC', user=dict(login='alex-pf'), node_id='I7')
+        self.gh.say(7, 'pfbot13', self.doc)
+        self.gh.say(7, 'pfbot13', '<!-- fabric:dispatch 555 2026-02-01T10:00:00Z -->\n<!-- fabric:grant 1001 -->')
         self.state = dict(phase='preview', run=555, main=MAIN, head=HEAD, pr=8, reason='готово',
+                          design_id=1001, fingerprint=design.digest(['Task', 'AC', self.doc]),
                           checks=dict(ok=True, head=HEAD), coverage=dict(covered=True))
         self.gh.say(7, 'pfbot13', delivery.record(self.state))
-        self.pr = dict(number=8, state='open', user=dict(login='pfbot13'), base=dict(ref='main'),
+        self.pr = dict(number=8, state='open', user=dict(login='pfbot13'), base=dict(ref='main', sha=MAIN),
                        head=dict(sha=HEAD, ref='feature/7-delivery', repo=dict(full_name=REPO)))
+        self.links = [dict(number=7, state='OPEN', repository=dict(nameWithOwner=REPO))]
+        self.graphql = self.gh.graphql
+        self.gh.graphql = self.query
         self.run = dict(id=909, path='.github/workflows/preview.yml', event='workflow_dispatch',
                         head_branch='main', head_sha=MAIN, status='completed', conclusion='success',
                         run_attempt=2, repository=dict(full_name=REPO), head_repository=dict(full_name=REPO))
@@ -62,6 +70,8 @@ class G1(unittest.TestCase):
                         workflow_run=dict(id=909), digest='sha256:'+hashlib.sha256(self.raw).hexdigest())
 
     def api(self, method, path, payload=None):
+        if method == 'GET' and path == BASE+'/issues/7':
+            return self.issue
         if method == 'GET' and path == BASE+'/pulls/8':
             return self.pr
         if method == 'GET' and path == BASE+'/git/ref/heads/main':
@@ -74,6 +84,12 @@ class G1(unittest.TestCase):
         if method == 'GET' and path == BASE+'/actions/runs/909/artifacts?name=receipt-909-2':
             return dict(total_count=1, artifacts=[self.art])
         return self.rest(method, path, payload)
+
+    def query(self, query, variables):
+        if 'closingIssuesReferences' in query and query != board.LINKED_PR_QUERY:
+            self.assertEqual(variables['pr'], 8)
+            return {'repository': {'pullRequest': {'closingIssuesReferences': {'nodes': self.links}}}}
+        return self.graphql(query, variables)
 
     def tick(self, dry=False):
         return dispatch.Dispatcher(self.gh, REPO, self.cfg, dry_run=dry, log=lambda _:None).tick()
@@ -113,6 +129,34 @@ class G1(unittest.TestCase):
         self.gh.say(7, 'pfbot13', delivery.record(self.state))
         self.tick()
         self.assertFalse(self.sent or self.gh.moves)
+
+    def test_approval_without_review_notice_cannot_merge(self):
+        self.tick()
+        self.gh.items[0]['fieldValueByName']['name'] = 'Approved'
+        self.tick()
+        self.assertFalse(self.gh.merged)
+
+    def test_approval_bound_to_issue_design_main_and_closing_links(self):
+        self.tick()
+        self.tick()
+        self.assertEqual(self.gh.status(7), 'need review')
+        self.gh.items[0]['fieldValueByName']['name'] = 'Approved'
+        for obj, change in [(self.issue, dict(body='changed')), (self.pr['base'], dict(sha='e'*40)),
+                            (self.links[0], dict(number=99)), (self.gh.comments[7][0], dict(body=self.doc+'!'))]:
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.tick()
+                self.assertFalse(self.gh.merged)
+
+    def test_approval_withdrawn_during_probe(self):
+        self.tick()
+        self.tick()
+        self.gh.items[0]['fieldValueByName']['name'] = 'Approved'
+        def withdraw(url):
+            self.gh.items[0]['fieldValueByName']['name'] = 'Need Review'
+            return self.public[url]
+        with patch.object(preview, 'fetch', side_effect=withdraw):
+            self.tick()
+        self.assertFalse(self.gh.merged)
 
     def test_lost_dispatch_response_never_repeats_and_comments_are_not_proof(self):
         self.result = {}

@@ -27,7 +27,8 @@ def measure(children=False):
         yield sample
     finally:
         end = resource.getrusage(who)
-        sample.update(seconds=time.monotonic() - start, rss_kib=end.ru_maxrss or None,
+        sample.update(at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                      seconds=time.monotonic() - start, rss_kib=end.ru_maxrss or None,
                       cpu_s=end.ru_utime + end.ru_stime - before.ru_utime - before.ru_stime)
 
 
@@ -57,26 +58,31 @@ def marker(events):
 
 
 def read(comments, bot, issue):
-    seen, rows = set(), []
+    seen = {}
     for c in comments:
         body = c['body']
         if c['user']['login'] != bot or not body.startswith(PREFIX):
             continue
         try:
-            events = json.loads(body.splitlines()[0][len(PREFIX):].removesuffix(' -->'))
+            if not body.endswith(' -->') or c.get('created_at') != c.get('updated_at'):
+                raise ValueError
+            events = json.loads(body[len(PREFIX):-4])
+            if not isinstance(events, list) or not events:
+                raise ValueError
             for row in events:
-                if row['role'] not in ROLES or row['id'] in seen:
-                    continue
+                if row['role'] not in ROLES or not isinstance(row['id'], str) or not row['id']:
+                    raise ValueError
                 stamp = datetime.fromisoformat(row['at'])
                 if stamp.tzinfo is None:
-                    continue
-                seen.add(row['id'])
-                rows.append(dict(issue=issue, role=row['role'], id=row['id'],
+                    raise ValueError
+                event_row = dict(issue=issue, role=row['role'], id=row['id'],
                                  at=stamp.astimezone(timezone.utc).isoformat(),
-                                 **{k: number(row.get(k)) for k in FIELDS}))
-        except (ValueError, KeyError, TypeError, IndexError):
-            continue
-    return rows
+                                 **{k: number(row.get(k)) for k in FIELDS})
+                if seen.setdefault(row['id'], event_row) != event_row:
+                    raise ValueError
+        except (ValueError, KeyError, TypeError, OverflowError):
+            raise ValueError('повреждена запись измерений Fabric') from None
+    return list(seen.values())
 
 
 def totals(rows):
@@ -175,9 +181,12 @@ def dashboard(rows, since='', until='', *, quality=None):
             raise ValueError
     except ValueError:
         return '# Fabric\n\n## BUG RATE — н/д\n\nНеверные границы периода UTC.\n'
-    rows = [r for r in rows if since <= r['at'] and (not until or r['at'] < until)]
     lines = ['# Fabric', '', f'Период UTC [{since or "начало"}, {until or "сейчас"})', '',
-             *bug_report(quality, since, until), '', '## Затраты, время и ресурсы', '',
+             *bug_report(quality, since, until), '']
+    if rows is None:
+        return '\n'.join([*lines, '## Затраты, время и ресурсы — н/д', '', 'История измерений неполна.\n'])
+    rows = [r for r in rows if since <= r['at'] and (not until or r['at'] < until)]
+    lines += ['## Затраты, время и ресурсы', '',
              'Неполные суммы обозначены «н/д».',
              '', '| Период | Задача | Роль | Вызовы | с | CPU с | RSS КиБ | Вход | Выход | USD |',
              '|---|---|---|---:|---:|---:|---:|---:|---:|---:|']

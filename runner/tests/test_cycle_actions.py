@@ -144,8 +144,35 @@ class Actions(unittest.TestCase):
             self.cycle([])
         self.assertFalse(self.calls)
 
+    def test_pr_transport_failure_does_not_repeat_paid_review(self):
+        test = 'import unittest\nfrom lib.a import x\nclass Test(unittest.TestCase):\n def test_x(self): self.assertEqual(x,1)\n'
+        state = self.cycle([self.plan, dict(replace={'lib/a.py':'x=1'}), dict(replace={'lib/b.py':'b=2'}),
+                            dict(replace={'tests/test_a.py':test})])
+        self.assertEqual(state['phase'], 'coverage')
+        with patch.object(delivery, 'publish_pr', side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            self.cycle([dict(covered=True, evidence={'AC1':'test_x'}), dict(accept=True, reason='ok')])
+        calls = len(self.calls)
+        self.assertEqual(self.cycle([])['phase'], 'preview')
+        self.assertEqual(len(self.calls), calls)
+        self.assertEqual(len(self.prs), 1)
+
+    def test_history_blocks_replayed_role_response_from_previous_run(self):
+        self.cycle([self.plan, dict(question='Что сделать?')])
+        self.say('owner', 'реализуй')
+        self.calls.clear()
+        with self.assertRaisesRegex(design.GateError, 'повторно'):
+            self.cycle([dict(replace={'lib/a.py':'x=1'})])
+
 
 class Isolation(unittest.TestCase):
+    def test_foreign_coverage_files_and_invalid_counts_cannot_cross_job_boundary(self):
+        import base64
+        data = dict(head='f'*40, log='ok', lcov={'other.py':dict(lines=1, hit=1)})
+        for lcov in [data['lcov'], {'lib/a.py':dict(lines=1, hit=2)}, {'lib/a.py':dict(lines=True, hit=1)}]:
+            with self.subTest(lcov=lcov), self.assertRaises(design.GateError):
+                raw = base64.b64encode(json.dumps(dict(data, lcov=lcov)).encode())
+                dev.read_report(raw, data['head'], CONFIG['engine']['files'])
+
     def test_setup_and_tests_cannot_read_ambient_variables_or_write_actions_outputs(self):
         import agent_stage
         import fabric_config

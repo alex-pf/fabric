@@ -117,18 +117,30 @@ class IssueContext:
     answer: str
 
 
-def issue_context(gh, repo: str, number: int, cfg) -> IssueContext:
+def issue_context(gh, repo: str, number: int, cfg, *, comments=None) -> IssueContext:
     issue = gh.rest('GET', f'/repos/{repo}/issues/{number}')
     if issue.get('state') != 'open' or 'pull_request' in issue:
         raise StageError('ожидалась открытая issue')
     if (issue.get('user') or {}).get('login') not in cfg.trusted_authors:
         raise StageError('автор issue не входит в trusted_authors')
-    comments = sorted(gh.paged(f'/repos/{repo}/issues/{number}/comments'), key=lambda c: c['id'])
+    if comments is None:
+        comments = gh.paged(f'/repos/{repo}/issues/{number}/comments')
+    comments = sorted(comments, key=lambda c: c['id'])
     bot, humans = bot_login(), set(cfg.humans)
     design = next((c for c in reversed(comments)
                    if c['user']['login'] == bot and c['body'].startswith(DESIGN_PREFIX)), None)
     if 'design' in cfg.stages and design is None:
         raise StageError('этап design включён, но опубликованного дизайна в issue нет')
+    gated_run = 'design' in cfg.stages and not cfg.delivery and os.environ.get('GITHUB_ACTIONS') == 'true'
+    if gated_run:
+        import delivery
+        try:
+            ident, _ = delivery.authorized(comments, bot, int(env('GITHUB_RUN_ID')))
+        except delivery.GateError as exc:
+            raise StageError(str(exc)) from None
+        if (env('GITHUB_RUN_ATTEMPT') != '1' or ident != design['id']
+                or not design['body'].rstrip().endswith('\nСтатус: готово')):
+            raise StageError('нет одобренного дизайна для первого запуска')
     discussion, question, answer = [], '', []
     for c in comments:
         login, text = c['user']['login'], c['body'].strip()
@@ -143,6 +155,8 @@ def issue_context(gh, repo: str, number: int, cfg) -> IssueContext:
             discussion.append(f'[{login}] {text}')
             if question:
                 answer.append(text)
+    if gated_run and question and not answer:
+        raise StageError('нужен ответ человека')
     return IssueContext(number=number, title=issue['title'], body=issue.get('body') or '',
                         node_id=issue['node_id'], design_url=design['html_url'] if design else '',
                         design=design['body'] if design else '', discussion=discussion,
@@ -283,6 +297,9 @@ def cmd_run(stream=sys.stdout, *, propose_only=False) -> int:
 
 def cmd_bundle() -> int:
     product, state, out = Path(env('PRODUCT_DIR')), Path(env('FABRIC_STATE')), Path(env('FABRIC_OUT'))
+    outputs = product / OUT_DIR
+    if outputs.is_symlink() or any((outputs / name).is_symlink() for name in ('result.json', 'pr.md')):
+        raise StageError('символические ссылки в результатах агента запрещены')
     saved = json.loads((state / 'context.json').read_text())
     try:
         outcome = json.loads((state / 'outcome.json').read_text())
@@ -328,7 +345,7 @@ def needs_human(gh, repo: str, number: int, text: str) -> None:
 
 def changed_files(product: Path, ref: str) -> list:
     base = git(product, 'merge-base', 'origin/main', ref)
-    return [f for f in git(product, 'diff', '--name-only', base, ref).splitlines() if f]
+    return [f for f in git(product, 'diff', '--no-renames', '--name-only', '-z', base, ref).split('\0') if f]
 
 
 def find_pr(gh, repo: str, branch: str):
@@ -379,6 +396,12 @@ def cmd_publish(gh=None) -> int:
     status = outcome.get('engine')
     if 'CHECK_RESULT' in os.environ:
         outcome['checks_ok'] = env('CHECK_RESULT') == 'success'
+
+    ctx = None
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        ctx = issue_context(gh, repo, number, cfg)
+        if board.issue_item(gh, cfg.board, ctx.node_id)[1] != 'In Progress':
+            raise StageError('карточка покинула разработку')
 
     pushed = False
     bundle = out / 'branch.bundle'
@@ -438,7 +461,7 @@ def cmd_publish(gh=None) -> int:
     if not TITLE.fullmatch(title):
         title = f'feat: {issue["title"]}'[:80]
     title = f'{title} (#{number})'
-    ctx = issue_context(gh, repo, number, cfg)
+    ctx = ctx or issue_context(gh, repo, number, cfg)
     pr_md = (out / 'pr.md').read_text(encoding='utf-8', errors='replace') if (out / 'pr.md').is_file() else ''
     body = (neutralize(pr_md or '## Что сделано\n\nОписание агентом не заполнено.')
             + f'\n\n---\ncloses #{number}'

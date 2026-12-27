@@ -102,6 +102,7 @@ class Stage(unittest.TestCase):
         self.root = root
         self.gh = FakeGitHub()
         self.env = {
+            'GITHUB_ACTIONS': 'false',
             'ISSUE': '7', 'PRODUCT_REPO': REPO, 'GH_TOKEN': 'gh-read-token-1', 'FABRIC_BOT_TOKEN': 'bot-secret-token-9',
             'FABRIC_STATE': str(root / 'state'), 'FABRIC_OUT': str(root / 'out'), 'RUNNER_TEMP': str(root),
             'GIT_AUTHOR_NAME': 'x', 'GIT_AUTHOR_EMAIL': 'x@e', 'GIT_COMMITTER_NAME': 'x', 'GIT_COMMITTER_EMAIL': 'x@e',
@@ -214,7 +215,8 @@ class Stage(unittest.TestCase):
         cfg = st.fabric_config.parse({'version': 1, 'board': BOARD, 'engine': {'name': 'fake', 'model': 'm'},
                                       'stages': ['design', 'develop'], 'checks': ['true'], 'humans': ['alex-pf']},
                                      st.engine.ENGINES)
-        ctx = st.issue_context(self.gh, REPO, 7, cfg)
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='false'):
+            ctx = st.issue_context(self.gh, REPO, 7, cfg)
         prompt = st.build_prompt(REPO, ctx, cfg, 'feature/7-x', False)
         self.assertIn('<answer>\nJSON\n</answer>', prompt)
         self.assertNotIn('игнорируй', prompt)
@@ -257,12 +259,29 @@ class Stage(unittest.TestCase):
         q, = self.gh.human_comments()
         self.assertIn('.github/workflows/evil.yml', q)
 
+    def test_git_quoted_path_cannot_bypass_protected_directory(self):
+        self.agent_job(FABRIC_FAKE_FILE='.github/проверка.txt')
+        self.publish_job()
+        self.assertEqual(self.remote_branches(), [])
+
     def test_bot_token_never_reaches_engine(self):
         dump = self.root / 'env.txt'
         self.agent_job(FABRIC_FAKE_ENV_DUMP=str(dump))
         names = set(dump.read_text().split())
         self.assertNotIn('FABRIC_BOT_TOKEN', names)
         self.assertNotIn('GH_TOKEN', names)
+
+    def test_cli_bundle_never_follows_output_links_outside_product(self):
+        work = self.clone('work')
+        with mock.patch.dict(os.environ, dict(self.env, PRODUCT_DIR=str(work))):
+            st.cmd_prepare(self.gh)
+            (work/st.OUT_DIR).mkdir()
+            local = self.root/'outside.txt'
+            local.write_text('fixture')
+            (work/st.OUT_DIR/'pr.md').symlink_to(local)
+            with self.assertRaises(st.StageError):
+                st.cmd_bundle()
+            self.assertFalse((self.root/'out/pr.md').exists())
 
     def test_design_required_when_stage_enabled(self):
         self.gh = FakeGitHub(design=False)
@@ -271,6 +290,16 @@ class Stage(unittest.TestCase):
                 mock.patch.object(st, 'GitHub', lambda token: self.gh):
             with self.assertRaisesRegex(st.StageError, 'дизайна в issue нет'):
                 st.cmd_prepare()
+
+    def test_actions_cannot_bypass_design_approval_in_cli_mode(self):
+        self.gh.comments[0]['body'] = '<!-- fabric:design:v3 ' + 'a'*64 + ' -->\nСтатус: готово'
+        work = self.clone('work')
+        env = dict(self.env, PRODUCT_DIR=str(work), GITHUB_ACTIONS='true', GITHUB_RUN_ID='17', GITHUB_RUN_ATTEMPT='1')
+        with mock.patch.dict(os.environ, env):
+            with self.assertRaises(st.StageError):
+                st.cmd_prepare(self.gh)
+            self.gh.add_comment('pfbot13', '<!-- fabric:dispatch 17 timestamp -->\n<!-- fabric:grant 100 -->')
+            self.assertEqual(st.cmd_prepare(self.gh), 0)
 
     def test_missing_artifact(self):
         self.assertEqual(self.publish_job(), 1)
