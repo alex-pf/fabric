@@ -34,7 +34,7 @@ class FakeGitHub:
     def card(self, number, status, repo=REPO):
         owner, name = repo.split('/')
         self.items.append({'id': f'ITEM{number}', 'fieldValueByName': {'name': status},
-                           'content': {'id': f'I{number}', 'number': number, 'title': f't{number}', 'url': '',
+                           'content': {'author': {'login': owner}, 'id': f'I{number}', 'number': number, 'title': f't{number}', 'url': '',
                                        'repository': {'name': name, 'visibility': 'PUBLIC', 'owner': {'login': owner}}}})
         self.comments.setdefault(number, [])
 
@@ -48,7 +48,7 @@ class FakeGitHub:
     # --- API
     def graphql(self, query, variables):
         if query is board.ITEMS_QUERY:
-            return {'node': {'items': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': self.items}}}
+            return {'node': {'items': {'totalCount': len(self.items), 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': self.items}}}
         if query is board.LINKED_PR_QUERY:
             state = 'OPEN' if self.pr_open else 'CLOSED'
             return {'node': {'timelineItems': {'nodes': [{'source': {'number': 77, 'state': state, 'url': ''}}]}}}
@@ -83,7 +83,7 @@ class FakeGitHub:
             return {'workflow_run_id': 555}
         if method == 'PUT' and path.endswith('/merge'):
             self.merged.append(int(path.split('/pulls/')[1].split('/')[0]))
-            return {'sha': 'abcdef12'}
+            return {'sha': 'abcdef12', 'merged': True}
         raise AssertionError(f'{method} {path}')
 
 

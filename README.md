@@ -10,8 +10,8 @@
 - `docs/journal.md` — журнал истории развития фабрики (главный артефакт проекта)
 - [`docs/pipeline.md`](docs/pipeline.md) — пайплайн разработки фичи (ядро фабрики)
 - `docs/decisions/` — записи принятых решений (почему выбрали тот или иной инструмент/подход)
-- `pipelines/` — CI/CD-пайплайны фабрики
-- `agents/` — конфигурации AI-агентов и автоматизации
+- [Запуск и dashboard в Actions](docs/actions-runner.md) — BUG RATE, затраты по ролям, контрольные точки и проверка стенда G1
+- [Контракт продукта](docs/product-contract.md) и [пример конфигурации G1](runner/templates/g1/fabric.yaml)
 
 ## Доски
 

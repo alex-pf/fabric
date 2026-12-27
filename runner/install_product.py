@@ -85,8 +85,7 @@ def verify_sha(gh, sha: str) -> None:
 DESIGN_WORKFLOW = ('.github/workflows/fabric-design.yml', Path('..') / 'g1' / 'fabric-design.yml')
 
 
-def uses_design(gh, repo: str) -> bool:
-    text = remote_file(gh, repo, '.fabric.yaml', 'main')
+def uses_design(text) -> bool:
     if text is None:
         return False
     import yaml
@@ -98,14 +97,15 @@ def plan(gh, args) -> dict:
     """Файлы, которые нужно записать в продукт: path → содержимое."""
     changes = {}
     wrappers = dict(WRAPPERS)
-    if uses_design(gh, args.repo):  # workflow Design сверяется design.verify_workflow — тот же пин
+    config = remote_file(gh, args.repo, '.fabric.yaml', 'main')
+    if config is None:
+        config = changes['.fabric.yaml'] = render_config(args)
+    if uses_design(config):  # workflow Design сверяется design.verify_workflow — тот же пин
         wrappers[DESIGN_WORKFLOW[0]] = DESIGN_WORKFLOW[1]
     for path, template in wrappers.items():
         want = render_wrapper(template, args.fabric_sha)
         if remote_file(gh, args.repo, path, 'main') != want:
             changes[path] = want
-    if remote_file(gh, args.repo, '.fabric.yaml', 'main') is None:
-        changes['.fabric.yaml'] = render_config(args)
     if remote_file(gh, args.repo, 'AGENTS.md', 'main') is None:
         changes['AGENTS.md'] = (Path(args.agents_md).read_text(encoding='utf-8') if args.agents_md
                                 else (TEMPLATES / 'AGENTS.md').read_text(encoding='utf-8'))
@@ -134,7 +134,9 @@ PR открыт `runner/install_product.py`. Существующие `.fabric.y
 
 - [ ] Environment `fabric-agent`, deployments только из `main`.
 - [ ] Секреты в нём: `FABRIC_BOT_TOKEN`, `LLM_API_KEY` (при необходимости `LLM_BASE_URL`; для подписки Codex — `CODEX_AUTH_JSON`; уведомления — `MM_URL`, `MM_BOT_TOKEN`, `MM_ALEX_USER_ID`).
-- [ ] Пока секретов нет, диспетчер пропускает тики без изменений.
+- [ ] Для Hermes API настроить защищённые Environment `fabric-hermes` и `fabric-design` по руководству.
+- [ ] При `delivery` проверить список авторов, права на одобрение и готовность стенда. Для G1 сверить `PREVIEW_ORIGIN` и наличие `preview.yml` в main.
+- [ ] Пока токена бота нет, диспетчер пропускает тики без изменений.
 - [ ] Если в `stages` есть `design`: колонки доски `Design`, `Design Review`, `Design Approved` (добавить в поле Status, не пересоздавая его).
 
 Порядок эксплуатации: [docs/actions-runner.md](https://github.com/{FABRIC_REPO}/blob/main/docs/actions-runner.md).

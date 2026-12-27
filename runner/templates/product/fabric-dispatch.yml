@@ -11,6 +11,7 @@ on:
         default: false
 permissions:
   contents: read
+  issues: read
 jobs:
   dispatch:
     if: github.ref == 'refs/heads/main'
@@ -18,4 +19,3 @@ jobs:
     with:
       fabric_ref: FABRIC_COMMIT_SHA
       dry_run: ${{ inputs.dry_run == true }}
-    secrets: inherit

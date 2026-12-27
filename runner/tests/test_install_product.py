@@ -116,6 +116,12 @@ class Install(unittest.TestCase):
         self.assertIn(f'ref: {SHA}', text)
         self.assertIn('LLM_API_KEY', text)
 
+    def test_fresh_delivery_installs_design_at_same_pin(self):
+        gh = FakeGitHub()
+        path = ip.TEMPLATES.parent / 'g1/fabric.yaml'
+        self.assertEqual(run(gh, '--fabric-yaml', str(path))[0], 0)
+        self.assertIn(f'ref: {SHA}', gh.written()['.github/workflows/fabric-design.yml'])
+
     def test_check_mode(self):
         gh = FakeGitHub({'.fabric.yaml': 'x', 'AGENTS.md': 'x'})
         code, _ = run(gh, '--check')

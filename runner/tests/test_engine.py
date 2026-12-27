@@ -75,9 +75,11 @@ class EngineRun(unittest.TestCase):
         dump = Path(self.tmp.name) / 'env.txt'
         secret, bot = 'sk-live-secret-123456', 'gho_bot_token_abcdef'
         result, log = self.run_fake(LLM_API_KEY=secret, FABRIC_BOT_TOKEN=bot, GH_TOKEN=bot, GITHUB_TOKEN=bot,
+                                    DASHBOARD_TOKEN=bot,
                                     FABRIC_FAKE_ENV_DUMP=dump, FABRIC_FAKE_EXIT=1,
                                     FABRIC_FAKE_OUTPUT=f'key={secret} token={bot}')
         names = set(dump.read_text().split())
+        self.assertNotIn('DASHBOARD_TOKEN', names)
         self.assertIn('LLM_API_KEY', names)  # ключ провайдера — адаптеру
         self.assertTrue(names.isdisjoint(engine.FORBIDDEN_ENV), names & set(engine.FORBIDDEN_ENV))
         for text in (log, result.log_tail):

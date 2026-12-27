@@ -22,4 +22,3 @@ jobs:
     with:
       issue: ${{ inputs.issue }}
       fabric_ref: FABRIC_COMMIT_SHA
-    secrets: inherit

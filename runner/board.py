@@ -33,12 +33,14 @@ query($projectId: ID!, $after: String) {
   node(id: $projectId) {
     ... on ProjectV2 {
       items(first: 50, after: $after) {
+        totalCount
         pageInfo { hasNextPage endCursor }
         nodes {
-          id
+          id type
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
           content {
-            ... on Issue { id number title url repository { name visibility owner { login } } }
+            __typename
+            ... on Issue { id number title url state stateReason closedAt author { login } repository { name visibility owner { login } } }
           }
         }
       }
@@ -69,18 +71,38 @@ def status_of(item: dict) -> str:
     return (item.get("fieldValueByName") or {}).get("name") or ""
 
 
-def fetch_items(gh, board: str) -> list:
+def fetch_snapshot(gh, board: str) -> tuple[list, bool]:
     """Все карточки-issue доски. Доска недоступна — исключение: тик должен падать громко."""
-    after, items = None, []
+    after, items, cursors = None, [], set()
+    complete, ids, expected = True, set(), None
     while True:
         node = gh.graphql(ITEMS_QUERY, {"projectId": board, "after": after}).get("node")
         if node is None:
             raise BoardError(f"доска {board} недоступна: проверь доступ бота")
         page = node["items"]
-        items.extend(it for it in page["nodes"] if (it.get("content") or {}).get("repository"))
-        if not page["pageInfo"]["hasNextPage"]:
-            return items
-        after = page["pageInfo"]["endCursor"]
+        if after is None:
+            expected = page.get('totalCount')
+        if type(expected) is not int or page.get('totalCount') != expected:
+            complete = False
+        for item in page['nodes']:
+            if not item or item.get('type') == 'REDACTED' or not item.get('content'):
+                complete = False
+                continue
+            ids.add(item['id'])
+            if item['content'].get('repository'):
+                items.append(item)
+            elif item.get('type') not in ('DRAFT_ISSUE', 'PULL_REQUEST'):
+                complete = False
+        if page['pageInfo']['hasNextPage'] is False:
+            return items, complete and len(ids) == expected
+        after = page['pageInfo']['endCursor']
+        if not after or after in cursors or page['pageInfo']['hasNextPage'] is not True:
+            raise BoardError('неполная пагинация доски')
+        cursors.add(after)
+
+
+def fetch_items(gh, board: str) -> list:
+    return fetch_snapshot(gh, board)[0]
 
 
 def linked_open_pr(gh, issue_node_id: str):

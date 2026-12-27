@@ -1,30 +1,9 @@
 #!/usr/bin/env python3
-"""Диспетчер доски продукта в GitHub Actions (ADR-0004) — замена watchdog.py без локального состояния.
+"""Тик Actions по доске продукта. Состояние восстанавливается из комментариев бота в issue.
 
-Один тик по расписанию, без LLM:
-- Approved     → squash-merge связанного PR от бота, карточка в Done (решение человека, исполнение бота).
-- In Progress  → есть живой запуск агента или вопрос человеку без ответа — ждём;
-                 иначе задача прервана: возврат в Todo с cooldown и лимитом попыток (ADR-0003),
-                 лимит исчерпан — вопрос человеку (паркинг).
-- Todo         → workflow_dispatch fabric-agent.yml, карточка в In Progress (этап design выключен).
-                 Не больше одного живого запуска агента на продукт; на паузе квоты старты не идут.
-
-С этапом design (#23) агент стартует только после решения человека по дизайну:
-- Todo            → Design: запуск модели Design (по одной задаче за раз).
-- Design          → дизайн опубликован в issue → Design Review + уведомление в Mattermost (без модели).
-                    Отказ ворот Design — вопрос человеку, карточка остаётся в Design.
-- Design Review   → решение человека, диспетчер карточку не трогает.
-- Design Approved → workflow_dispatch fabric-agent.yml, карточка в In Progress.
-                    Прерванная задача возвращается в Design Approved, а не в Todo: дизайн уже одобрен.
-
-Состояние — служебные комментарии бота в issue:
-  <!-- fabric:dispatch <run_id> <ISO> -->         запуск агента по задаче
-  <!-- fabric:requeue <ISO> fail|quota -->        возврат прерванной задачи в Todo
-  <!-- fabric:quota-until <ISO> -->               пауза по квоте провайдера (пишет этап агента)
-  <!-- fabric:needs-human -->                     вопрос человеку (пишут агент, Design и диспетчер)
-
-Окружение: PRODUCT_REPO, PRODUCT_DIR (клон main с .fabric.yaml), FABRIC_BOT_TOKEN,
-DRY_RUN=true|1, необязательно FABRIC_BOT_LOGIN, MM_URL, MM_BOT_TOKEN, MM_ALEX_USER_ID.
+В delivery первый запуск требует Design Approved. Контрольные точки, повторы и ожидание
+стенда остаются в In Progress. Старый маршрут без delivery описан в docs/actions-runner.md.
+Окружение: PRODUCT_REPO, PRODUCT_DIR, FABRIC_BOT_TOKEN, необязательно DRY_RUN и MM_*.
 """
 from __future__ import annotations
 
@@ -38,6 +17,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import board  # noqa: E402
 import fabric_config  # noqa: E402
+import delivery
+import metrics
+import preview
 from github_api import GitHub, GitHubError  # noqa: E402
 
 AGENT_WORKFLOW = 'fabric-agent.yml'
@@ -83,6 +65,9 @@ class Card:
     quota_after_run: bool = False  # последний запуск упёрся в квоту
     design_id: int = 0             # последний опубликованный дизайн
     design_url: str = ''
+    state: dict = dataclasses.field(default_factory=dict)
+    design_ready: bool = False
+    grant_id: int = 0
 
     @property
     def waiting_human(self) -> bool:
@@ -94,10 +79,14 @@ def read_card(item: dict, comments: list, bot: str, humans: set) -> Card:
     for c in sorted(comments, key=lambda c: c['id']):
         login, body = c['user']['login'], c['body'].strip()
         if login == bot:
+            if saved := delivery.checkpoint(body):
+                card.state = saved
             if body.startswith(MARK_HUMAN):
                 card.question_id, card.answered = c['id'], False
                 card.fail_attempts, card.last_requeue = 0, None
             elif m := DISPATCH.match(body):
+                grant = delivery.GRANT.match(body)
+                card.grant_id = int(grant[2]) if grant else 0
                 card.run_id, card.run_at, card.quota_after_run = int(m[1]), parse_ts(m[2]), False
             elif m := REQUEUE.match(body):
                 card.last_requeue = parse_ts(m[1])
@@ -105,6 +94,7 @@ def read_card(item: dict, comments: list, bot: str, humans: set) -> Card:
             elif m := QUOTA.match(body):
                 card.quota_until, card.quota_after_run = parse_ts(m[1]), True
             elif body.startswith(DESIGN_PREFIX):
+                card.design_ready = bool(delivery.DESIGN.match(body) and body.endswith('\nСтатус: готово'))
                 card.design_id, card.design_url = c['id'], c.get('html_url') or ''
         elif login in humans and body and card.question_id:
             card.answered = True
@@ -114,6 +104,8 @@ def read_card(item: dict, comments: list, bot: str, humans: set) -> Card:
 class Dispatcher:
     def __init__(self, gh, repo: str, cfg, *, bot: str = 'pfbot13', dry_run: bool = False, design=None,
                  notify=None, review=None, log=print):
+        self.rows = []
+        self.items, self.complete = [], False
         self.gh, self.repo, self.cfg, self.bot = gh, repo, cfg, bot
         self.dry_run, self.design, self.notify, self.review, self.log = dry_run, design, notify, review, log
 
@@ -150,9 +142,6 @@ class Dispatcher:
                 return {'status': 'queued'} if card.run_at and now() - card.run_at < DISPATCH_GRACE else {}
             raise
 
-    def run_active(self, card: Card) -> bool:
-        return self.last_run(card).get('status') in ACTIVE
-
     def finished_with_pr(self, card: Card, run: dict) -> bool:
         """Агент закончил, PR открыт, а карточку в In Progress вернула автоматизация доски."""
         return (run.get('conclusion') == 'success' and not card.quota_after_run
@@ -162,18 +151,31 @@ class Dispatcher:
 
     def merge_approved(self, card: Card) -> None:
         issue = card.item['content']
-        pr = board.linked_open_pr(self.gh, issue['id'])
+        if self.cfg.delivery:
+            history = self.comments(card.number)
+            card = read_card(card.item, history, self.bot, set(self.cfg.humans))
+            if card.waiting_human or not preview.ready(self.gh, self.repo, self.cfg, card.number, card.state, self.bot):
+                self.log(f'#{card.number}: не подтверждены стенд и HEAD для merge')
+                return
+            pr = {'number': card.state['pr']}
+        else:
+            pr = board.linked_open_pr(self.gh, issue['id'])
         if not pr:
             self.log(f'#{card.number}: в Approved нет открытого PR — пропуск')
             return
         if self.dry_run:
             self.log(f'dry-run: #{card.number} merge PR #{pr["number"]} + Done')
             return
-        merged = self.gh.rest('PUT', f'/repos/{self.repo}/pulls/{pr["number"]}/merge', {'merge_method': 'squash'})
+        params = {'merge_method': 'squash'}
+        if self.cfg.delivery:
+            params['sha'] = card.state['head']
+        merged = self.gh.rest('PUT', f'/repos/{self.repo}/pulls/{pr["number"]}/merge', params)
+        if merged.get('merged') is False or (self.cfg.delivery and merged.get('merged') is not True):
+            return
         self.log(f'#{card.number}: PR #{pr["number"]} merged ({str(merged.get("sha", ""))[:8]})')
         self.move(card, 'Done')
 
-    def requeue(self, card: Card) -> None:
+    def requeue(self, card: Card) -> bool | None:
         limits = self.cfg.limits
         if card.quota_after_run:
             reason, label = 'quota', 'квота провайдера, попытка не расходуется'
@@ -187,6 +189,10 @@ class Dispatcher:
                              'снимает паузу и даёт новую серию попыток; при необходимости уточните в нём задачу.')
                 return
             reason, label = 'fail', f'попытка {card.fail_attempts + 1}/{limits["max_resume_attempts"]}'
+        if self.cfg.delivery:
+            # Прерванный запуск остаётся в In Progress. Одобрение всегда даёт человек.
+            self.comment(card.number, f'<!-- fabric:requeue {iso(now())} {reason} -->\nFabric: повтор ({label}).')
+            return True
         queue = DESIGN_APPROVED if self.gated else 'Todo'
         self.log(f'#{card.number}: прерванная задача — возврат в {queue} ({label})')
         self.comment(card.number, f'<!-- fabric:requeue {iso(now())} {reason} -->\n'
@@ -208,6 +214,12 @@ class Dispatcher:
         elif outcome == 'waiting':
             self.log(f'#{card.number}: Design задал вопрос человеку')
         elif outcome == 'ready':
+            if self.cfg.delivery:
+                saved = read_card(card.item, self.comments(card.number), self.bot, set(self.cfg.humans))
+                expected = f'https://github.com/{self.repo}/issues/{card.number}#issuecomment-{saved.design_id}'
+                if saved.waiting_human or not saved.design_ready or url != expected:
+                    self.log(f'#{card.number}: не подтверждён готовый комментарий Design')
+                    return
             self.move(card, DESIGN_REVIEW)
             card.status = DESIGN_REVIEW
             card.design_url = url or card.design_url
@@ -235,14 +247,26 @@ class Dispatcher:
 
     def start(self, card: Card) -> bool:
         """Запуск агента по задаче. True — запуск состоялся."""
+        if self.cfg.delivery and (not card.design_ready or card.state.get('design_id', card.design_id) != card.design_id):
+            self.log(f'#{card.number}: нет подтверждённого дизайна для разработки')
+            return False
+        if self.cfg.delivery and card.status == 'In Progress' and card.state.get('run') != card.run_id:
+            if not card.run_id or card.grant_id != card.design_id or not self.requeue(card):
+                return False
         if self.dry_run:
             self.log(f'dry-run: #{card.number} → In Progress, запуск {AGENT_WORKFLOW}')
             return True
-        self.move(card, 'In Progress')
+        if card.status != 'In Progress':
+            self.move(card, 'In Progress')
         result = self.gh.rest('POST', f'/repos/{self.repo}/actions/workflows/{AGENT_WORKFLOW}/dispatches',
                               {'ref': 'main', 'inputs': {'issue': str(card.number)}, 'return_run_details': True})
         run_id = result.get('workflow_run_id') or 0
-        self.comment(card.number, f'<!-- fabric:dispatch {run_id} {iso(now())} -->\n'
+        if self.cfg.delivery and (type(run_id) is not int or run_id < 1):
+            self.comment(card.number, f'{MARK_HUMAN}\nGitHub не подтвердил ID запуска. Проверьте Actions '
+                         'и верните карточку в Design Approved после завершения запуска.')
+            return False
+        grant = f'<!-- fabric:grant {card.design_id} -->\n' if self.cfg.delivery else ''
+        self.comment(card.number, f'<!-- fabric:dispatch {run_id} {iso(now())} -->\n{grant}'
                      f'Fabric: задача передана агенту `{self.cfg.engine.name}/{self.cfg.engine.model}`'
                      + (f', [запуск](https://github.com/{self.repo}/actions/runs/{run_id}).' if run_id else '.'))
         self.log(f'#{card.number}: запуск агента {run_id or "(id не вернулся)"}')
@@ -251,8 +275,11 @@ class Dispatcher:
     # ------------------------------------------------------------ тик
 
     def tick(self) -> int:
-        items = [it for it in board.fetch_items(self.gh, self.cfg.board)
+        snapshot, complete = board.fetch_snapshot(self.gh, self.cfg.board)
+        items = [it for it in snapshot
                  if f"{it['content']['repository']['owner']['login']}/{it['content']['repository']['name']}" == self.repo]
+        self.items, self.complete = items, complete
+        items = [it for it in items if (it['content'].get('author') or {}).get('login') in self.cfg.trusted_authors]
         humans = set(self.cfg.humans)
         errors = 0
         for item in [it for it in items if board.status_of(it).lower() == 'approved']:
@@ -267,14 +294,19 @@ class Dispatcher:
             watched |= {DESIGN.lower(), DESIGN_REVIEW.lower(), DESIGN_APPROVED.lower()}
         cards = []
         for item in items:
-            if board.status_of(item).lower() in watched:
+            watched_item = board.status_of(item).lower() in watched
+            if watched_item or self.cfg.delivery:
                 try:
-                    cards.append(read_card(item, self.comments(item['content']['number']), self.bot, humans))
+                    number = item['content']['number']
+                    comments = self.comments(number)
+                    self.rows.extend(metrics.read(comments, self.bot, number))
+                    if watched_item:
+                        cards.append(read_card(item, comments, self.bot, humans))
                 except Exception as exc:  # noqa: BLE001
                     errors += 1
                     self.log(f'#{item["content"]["number"]}: не прочитана история issue ({type(exc).__name__})')
 
-        busy = False
+        busy, resume = False, []
         for card in cards:
             if card.waiting_human:
                 self.log(f'#{card.number}: ждёт ответа человека')
@@ -299,6 +331,20 @@ class Dispatcher:
                 if run.get('status') in ACTIVE:
                     busy = True
                     self.log(f'#{card.number}: агент работает (запуск {card.run_id})')
+                elif self.cfg.delivery:
+                    if card.state.get('phase') == 'preview':
+                        def save_preview(state):
+                            self.comment(card.number, delivery.record(state))
+
+                        url = preview.ready(self.gh, self.repo, self.cfg, card.number, card.state, self.bot,
+                                            save=None if self.dry_run else save_preview)
+                        if url:
+                            self.comment(card.number, f'Стенд проверен [открыть]({url}) · SHA `{card.state["head"]}`')
+                            self.move(card, board.REVIEW)
+                        else:
+                            self.log(f'#{card.number}: ждём доступный стенд для принятого SHA')
+                    elif card.run_id:
+                        resume.append(card)
                 elif self.finished_with_pr(card, run):
                     self.log(f'#{card.number}: PR готов, карточка возвращается в ревью')
                     self.move(card, board.REVIEW)
@@ -313,7 +359,7 @@ class Dispatcher:
         if self.gated:
             errors += self.start_design(cards, paused)
         queue = DESIGN_APPROVED if self.gated else 'Todo'
-        todo = [c for c in cards if c.status.lower() == queue.lower() and not c.waiting_human]
+        todo = resume + [c for c in cards if c.status.lower() == queue.lower() and not c.waiting_human]
         if not todo:
             self.log(f'{queue} пуст — тик без запусков агента')
         elif busy:
@@ -364,7 +410,7 @@ def design_hook(gh, repo: str):
         if repo != design.REPO:
             return 'unsupported: Design пока подключён только для ' + design.REPO, ''
         try:
-            url = design.ensure(api, item, {})
+            url = design.ensure(api, item, issue_only=True)
         except design.Pending:
             return 'pending', ''
         except design.Waiting:
@@ -388,7 +434,7 @@ def mattermost_hooks(repo: str):
 
     def notify(card):
         url = f'https://github.com/{repo}/issues/{card.number}#issuecomment-{card.question_id}'
-        mm.notify(f'{repo}#{card.number}', card.question_id, f'Вопрос агента: {url}\nОтветьте в issue.')
+        mm.post(f'{repo}#{card.number}:{card.question_id}', f'Вопрос агента: {url}\nОтветьте в issue.')
 
     def review(card, url):
         title = card.item['content'].get('title') or ''
@@ -399,20 +445,36 @@ def mattermost_hooks(repo: str):
     return notify, review
 
 
+def write_summary(rows, quality):
+    with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+        summary.write(metrics.dashboard(rows, os.environ.get('DASHBOARD_SINCE', ''),
+                                        os.environ.get('DASHBOARD_UNTIL', ''), quality=quality))
+
+
 def main() -> int:
     repo = os.environ['PRODUCT_REPO']
     cfg = fabric_config.load(Path(os.environ['PRODUCT_DIR']) / '.fabric.yaml')
+    report = cfg.delivery and os.environ.get('GITHUB_STEP_SUMMARY')
     token = os.environ.get('FABRIC_BOT_TOKEN', '')
     if not token:
+        if report:
+            write_summary([], None)
         print('FABRIC_BOT_TOKEN не задан (нет Environment fabric-agent или секрета) — тик пропущен')
         return 0
-    os.environ['GH_TOKEN'] = token  # design.py скачивает артефакт Design с этим токеном
+    os.environ['GH_TOKEN'] = token  # design.archive скачивает артефакты Design и preview
     gh = GitHub(token)
     dry = os.environ.get('DRY_RUN', '').lower() in ('1', 'true')
     notify, review = mattermost_hooks(repo)
     dispatcher = Dispatcher(gh, repo, cfg, bot=os.environ.get('FABRIC_BOT_LOGIN', 'pfbot13'), dry_run=dry,
                             design=design_hook(gh, repo), notify=notify, review=review)
-    return dispatcher.tick()
+    try:
+        return dispatcher.tick()
+    finally:
+        if report:
+            reader = os.environ.get('DASHBOARD_TOKEN')
+            quality = metrics.collect_bugs(GitHub(reader) if reader else None, repo,
+                                           dispatcher.items, complete=dispatcher.complete)
+            write_summary(dispatcher.rows, quality)
 
 
 if __name__ == '__main__':

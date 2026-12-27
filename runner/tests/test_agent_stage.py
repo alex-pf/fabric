@@ -29,7 +29,7 @@ limits: {{fix_rounds: {rounds}}}
 
 class FakeGitHub:
     def __init__(self, design=True):
-        self.issue = {'state': 'open', 'title': 'Сохранение состояния', 'body': '## Критерии приёмки\n1. работает',
+        self.issue = {'user': {'login':'alex-pf'}, 'state': 'open', 'title': 'Сохранение состояния', 'body': '## Критерии приёмки\n1. работает',
                       'node_id': 'I_1'}
         self.comments, self.prs, self.moves = [], [], []
         self.automation = 0  # сколько раз автоматизация доски перебьёт наш перевод
@@ -141,6 +141,29 @@ class Stage(unittest.TestCase):
         return sh(self.origin, 'git', 'branch', '--list', 'feature/*').split()
 
     # ------------------------------------------------------------------ сценарии
+
+    def test_cli_actions_checks_on_another_clone_and_cannot_accept_wrong_head(self):
+        work = self.clone('propose')
+        with mock.patch.dict(os.environ, dict(self.env, PRODUCT_DIR=str(work))), \
+                mock.patch.object(st, 'GitHub', lambda token: self.gh), \
+                mock.patch.object(st, 'run_checks', side_effect=AssertionError('проверки на VM агента')):
+            self.assertEqual(st.cmd_prepare(), 0)
+            self.assertEqual(st.cmd_run(stream=io.StringIO(), propose_only=True), 0)
+            self.assertEqual(st.cmd_bundle(), 0)
+        clean = self.clone('check')
+        with mock.patch.dict(os.environ, dict(self.env, PRODUCT_DIR=str(clean))):
+            self.assertEqual(st.cmd_cli_check(), 0)
+            self.assertTrue((clean/'lib/feature.txt').exists())
+            path = self.root/'out/meta.json'
+            meta = json.loads(path.read_text())
+            path.write_text(json.dumps(dict(meta, head='a'*40)))
+            with self.assertRaises(st.StageError):
+                st.cmd_cli_check()
+            path.write_text(json.dumps(meta))
+        with mock.patch.dict(os.environ, CHECK_RESULT='failure'):
+            self.assertEqual(self.publish_job(), 1)
+        self.assertFalse(self.gh.prs)
+        self.assertFalse(self.gh.moves)
 
     def test_happy_path_new_branch_pr_and_card(self):
         self.agent_job()

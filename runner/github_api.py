@@ -49,6 +49,8 @@ class GitHub:
         result, page = [], 1
         while True:
             batch = self.rest('GET', f'{path}{sep}per_page=100&page={page}')
+            if not isinstance(batch, list) or len(batch) > 100:
+                raise GitHubError(200, 'неверный формат страницы GitHub')
             result.extend(batch)
             if len(batch) < 100:
                 return result
