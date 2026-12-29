@@ -270,13 +270,15 @@ def design_profile(api, sha):
     return default_profile() if profile == default_profile() else profile
 
 
-GENERATION_ID = {'hermes-api': r'run_[a-f0-9]{32}', 'openai': r'chatcmpl-[A-Za-z0-9_-]{1,200}', 'anthropic-messages': r'msg_[A-Za-z0-9_-]{1,200}',
+GENERATION_ID = {'gateway': r'gw_[a-f0-9]{32}', 'hermes-api': r'run_[a-f0-9]{32}', 'openai': r'chatcmpl-[A-Za-z0-9_-]{1,200}', 'anthropic-messages': r'msg_[A-Za-z0-9_-]{1,200}',
                  'openai-compatible': r'[A-Za-z0-9_.:-]{1,200}'}
 
 
 def provider_label(profile):
     if profile['api'] == 'hermes-api':
         return 'Hermes API / Codex'
+    if profile['api'] == 'gateway':
+        return 'Шлюз моделей Fabric'
     if profile['api'] == 'openai':
         return 'OpenAI API'
     host = urlsplit(profile['base_url'] or 'https://api.anthropic.com').hostname
@@ -286,7 +288,7 @@ def provider_label(profile):
 CLARIFICATION = '<!-- fabric:design-clarification '
 
 
-def verify_workflow(api, sha, *, hermes=False):
+def verify_workflow(api, sha, *, current=False):
     template = (ROOT / 'templates/g1/fabric-design.yml').read_bytes()
     entry = api('GET', f'{BASE}/contents/{WORKFLOW}?ref={sha}')
     if entry['type'] == 'file' and entry['encoding'] == 'base64':
@@ -298,7 +300,7 @@ def verify_workflow(api, sha, *, hermes=False):
         pattern = re.escape(template).replace(b'FABRIC_COMMIT_SHA', b'[a-f0-9]{40}')
         # Побайтовый шаблон до #57; нормализуем только единственный закреплённый ref.
         normalized, count = re.subn(rb'(?m)^          ref: [a-f0-9]{40}$', b'          ref: FABRIC_COMMIT_SHA', actual)
-        if (not hermes and count == 1 and hashlib.sha256(normalized).hexdigest() ==
+        if (not current and count == 1 and hashlib.sha256(normalized).hexdigest() ==
                 '79ae1d26641a71c39d23cfd18f6d8cdf2842d356e971d53b90ad0b59cb0b77ee'):
             return
         if re.fullmatch(pattern, actual):
@@ -377,7 +379,7 @@ def ensure(api, item, wait=None, *, sha=None, issue_only=False):
         raise GateError('Design доступен только для публичных задач G1')
     base, sha = BASE, sha or main_sha(api)
     profile = design_profile(api, sha)
-    verify_workflow(api, sha, hermes=profile['api'] == 'hermes-api')
+    verify_workflow(api, sha, current=profile['api'] in ('hermes-api', 'gateway'))
     version, ctx, comments = collect(api, num, sha)
     criteria = ctx['критерии']
     if not criteria:

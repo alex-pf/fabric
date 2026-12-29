@@ -4,7 +4,7 @@
 
 | Адаптер | CLI | Провайдеры | Статус |
 |---|---|---|---|
-| [`hermes`](hermes/README.md) | Hermes Agent v0.23.6 | `kimi-coding`, `openrouter`, `anthropic`, `openai` | основной |
+| [`hermes`](hermes/README.md) | Hermes Agent v0.23.6 | `openrouter`, `anthropic`, `openai` | доступен |
 | [`codex`](codex/README.md) | Codex CLI 0.174.0 | OpenAI (API-ключ или подписка) | ждёт живой проверки (#57) |
 | [`fake`](fake/README.md) | — | — | тесты и dry-run |
 

@@ -2,7 +2,7 @@
 """Подключение и обновление продукта на Actions-раннере фабрики (ADR-0004) — PR от бота.
 
     install_product.py --repo OWNER/NAME --fabric-sha <40hex>
-        [--board PVT_... --engine hermes --provider kimi-coding --model kimi-k2-thinking --human alex-pf]
+        [--board PVT_... --engine hermes --provider openrouter --model demo-model --human alex-pf]
         [--fabric-yaml FILE] [--agents-md FILE] [--check] [--dry-run]
 
 - Обёртки `.github/workflows/fabric-dispatch.yml` и `fabric-agent.yml` рендерятся из

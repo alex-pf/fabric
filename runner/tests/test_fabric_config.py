@@ -16,8 +16,8 @@ version: 1
 board: PVT_kwHOAFFxns4BtBKi
 engine:
   name: fake
-  provider: kimi-coding
-  model: kimi-k2-thinking
+  provider: openrouter
+  model: demo-model
 stages: [design, develop]
 setup:
   - echo setup
@@ -56,7 +56,7 @@ class Base(unittest.TestCase):
 class ValidConfig(Base):
     def test_full_example(self):
         cfg = self.parse(self.data)
-        self.assertEqual(cfg.engine, fc.Engine(name='fake', model='kimi-k2-thinking', provider='kimi-coding'))
+        self.assertEqual(cfg.engine, fc.Engine(name='fake', model='demo-model', provider='openrouter'))
         self.assertEqual(cfg.stages, ('design', 'develop'))
         self.assertEqual(cfg.checks, ('flutter analyze', 'flutter test'))
         self.assertEqual(cfg.humans, ('alex-pf',))
@@ -151,9 +151,9 @@ class Rejections(Base):
 class DesignSection(Base):
     def test_default_and_custom(self):
         self.assertEqual(self.parse(self.data).design, fc.DESIGN_DEFAULT)
-        self.data['design'] = {'api': 'anthropic-messages', 'model': 'kimi-k2-thinking',
-                               'base_url': 'https://api.kimi.com/coding/', 'max_completion_tokens': 16384}
-        self.assertEqual(self.parse(self.data).design['base_url'], 'https://api.kimi.com/coding')
+        self.data['design'] = {'api': 'anthropic-messages', 'model': 'demo-model',
+                               'base_url': 'https://api.example.com/coding/', 'max_completion_tokens': 16384}
+        self.assertEqual(self.parse(self.data).design['base_url'], 'https://api.example.com/coding')
 
     def test_rejections(self):
         for design, fragment in (({'api': 'x', 'model': 'm'}, 'design.api'),
@@ -189,7 +189,7 @@ class GithubOutput(Base):
     def test_values(self):
         out = self.outputs(fc.github_output(self.parse(self.data)))
         self.assertEqual(out['engine_name'], 'fake')
-        self.assertEqual(out['engine_model'], 'kimi-k2-thinking')
+        self.assertEqual(out['engine_model'], 'demo-model')
         self.assertEqual(out['engine_reasoning'], '')
         self.assertEqual(out['stages'], 'design,develop')
         self.assertEqual(out['job_timeout_minutes'], str(45 + fc.JOB_MARGIN_MINUTES))

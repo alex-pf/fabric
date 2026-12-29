@@ -1,22 +1,25 @@
-# Пример для G1. Сверить доску, файлы и модель. PREVIEW_ORIGIN задаётся в Actions.
+# Контракт G1 для фабрики: https://github.com/alex-pf/fabric/blob/main/docs/product-contract.md
 version: 1
-board: PVT_kwHOAFFxns4BtBKi
+board: PVT_kwDOFloUFM4BxeU2          # https://github.com/orgs/PF-fabric/projects/1
 stages: [design, develop]
 humans: [alex-pf]
 trusted_authors: [alex-pf]
+# Аналитика и дизайн
 design:
-  api: hermes-api
-  model: gpt-6.2-sol
+  api: gateway
+  model: claude-opus-5-6
+  max_completion_tokens: 32768
+# Разработка: код и тесты пишет model, планирует и принимает lead, независимо проверяет reviewer
 engine:
-  name: hermes-api
-  model: gpt-6.2-sol
-  files:
-    - lib/game/health/planet_health.dart
-    - test/planet_health_test.dart
+  name: gateway
+  model: GigaChat-4-708B-A41B
+  lead: claude-opus-5-6
+  reviewer: claude-opus-5-6
+  files: [lib/**, test/**]
 delivery:
-  max_tasks: 4
+  max_tasks: 8
   visual_labels: [ui, ux, visual, экран]
-  prices: {}  # без подтверждённых тарифов стоимость неизвестна
+  prices: {}  # подписки: стоимость запроса неизвестна
 setup:
   - git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$FABRIC_TOOLS/flutter"
   - export PATH="$FABRIC_TOOLS/flutter/bin:$PATH"
@@ -26,5 +29,5 @@ checks:
   - flutter analyze --no-fatal-infos
   - flutter test --coverage
 limits:
-  fix_rounds: 2
+  fix_rounds: 6
   timeout_minutes: 60

@@ -8,11 +8,11 @@
 
 ```yaml
 version: 1
-board: PVT_kwHOAFFxns4BtBKi     # node-id доски продукта (Projects v2)
+board: PVT_kwDOFloUFM4BxeU2     # node-id доски продукта (Projects v2)
 engine:
   name: hermes                  # адаптер из engines/<name>/ в fabric
-  provider: kimi-coding         # необязательно; смысл задаёт адаптер
-  model: kimi-k2-thinking
+  provider: openrouter         # необязательно; смысл задаёт адаптер
+  model: demo-model
   reasoning: high               # необязательно
 stages: [design, develop]       # включённые этапы, opt-in
 setup:                          # bash на отдельной VM перед checks
@@ -24,8 +24,8 @@ checks:                         # ворота качества, по поряд
 humans: [alex-pf]               # чьи ответы принимаются на вопросы агента
 design:                         # необязательно: API этапа Design; без секции — OpenAI gpt-6.2-sol
   api: anthropic-messages       # openai | anthropic-messages | openai-compatible
-  base_url: https://api.kimi.com/coding
-  model: kimi-k2-thinking
+  base_url: https://api.example.com/coding
+  model: demo-model
   max_completion_tokens: 16384
 limits:                         # всё необязательно, ниже — значения по умолчанию
   timeout_minutes: 60
@@ -39,16 +39,17 @@ limits:                         # всё необязательно, ниже �
 |---|---|---|
 | `version` | да | Версия контракта, сейчас только `1`. |
 | `board` | да | Node-id доски продукта (`PVT_…`), которую опрашивает диспетчер. |
-| `engine.name` | да | Имя адаптера движка агента. Для локального движка нужен `engines/<name>/run.sh`; `hermes-api` — отдельная удалённая джоба. |
-| `engine.files` | для `hermes-api` | Точный allowlist существующих текстовых файлов на SHA запуска (контекст и область изменений). |
+| `engine.name` | да | Имя адаптера движка агента. Для локального движка нужен `engines/<name>/run.sh`; `gateway` и `hermes-api` — отдельная удалённая джоба. |
+| `engine.files` | для `gateway` и `hermes-api` | Что агенты читают и меняют. Для `hermes-api` — точный список существующих файлов. Для `gateway` допустимы маски `каталог/**`, под ними можно создавать новые файлы. |
+| `engine.lead`, `engine.reviewer` | нет | Только `gateway`: модель лида (план и приёмка) и независимого ревьюера. Без `lead` работает `model`, без `reviewer` — `lead`. |
 | `engine.model` | да | Модель в обозначениях движка. |
-| `engine.provider` | нет | Провайдер, если движок мультипровайдерный (например, `kimi-coding`, `openrouter` у `hermes`). |
+| `engine.provider` | нет | Провайдер, если движок мультипровайдерный (например, `openrouter` у `hermes`). |
 | `engine.reasoning` | нет | Уровень рассуждений, если движок его поддерживает. |
 | `stages` | да | Непустое подмножество `design`, `develop`, без повторов. |
 | `setup` | нет | Shell-команды подготовки тулчейна, выполняются одним bash-скриптом с `set -euo pipefail` в корне продукта. Ставьте инструменты в одноразовый `$FABRIC_TOOLS`. Добавляйте пути для проверок через `$GITHUB_PATH`. |
 | `checks` | да | Команды ворот качества. Этап агента прогоняет их после работы агента; красные — раунд исправлений, затем вопрос человеку вместо PR. Это фильтр до PR, а не замена CI продукта: обязательные проверки ruleset на PR остаются главными воротами. |
 | `humans` | да | GitHub-логины людей. Только их ответ снимает паузу `needs-human`. |
-| `design.api` | нет | Адаптер API этапа Design: `openai` (по умолчанию), `anthropic-messages` (Anthropic и совместимые, например Kimi Code), `openai-compatible` (chat/completions, например OpenRouter), `hermes-api` (Codex через выделенный Hermes API Server). Один запрос без инструментов на версию контекста, квитанция с моделью, ID ответа и токенами — для всех адаптеров. |
+| `design.api` | нет | Адаптер API этапа Design: `openai` (по умолчанию), `anthropic-messages` (Anthropic и совместимые), `openai-compatible` (chat/completions, например OpenRouter), `hermes-api` (Codex через выделенный Hermes API Server), `gateway` ([шлюз моделей](model-gateway.md)). Один запрос без инструментов на версию контекста, квитанция с моделью, ID ответа и токенами — для всех адаптеров. |
 | `design.model` | с `design` | Модель Design. Квитанция с другой моделью отвергается. |
 | `design.base_url` | для `openai-compatible` | HTTPS-адрес API. Для `anthropic-messages` по умолчанию `https://api.anthropic.com`. |
 | `design.max_completion_tokens` | нет | Лимит ответа, 1–32768, по умолчанию 8192. У «думающих» моделей сюда входят и токены рассуждения. |
@@ -65,14 +66,14 @@ limits:                         # всё необязательно, ниже �
 | Поле | Ограничения и смысл |
 |---|---|
 | `trusted_authors` | Непустой список авторов исходных issue. По умолчанию совпадает с `humans`. Ответы принимаются только от `humans`. |
-| `delivery` | Необязательная секция. Требует `stages: [design, develop]`, `engine.name: hermes-api`, исходники и тесты в `engine.files`. |
+| `delivery` | Необязательная секция. Требует `stages: [design, develop]`, `engine.name: gateway` или `hermes-api`, исходники и тесты в `engine.files`. |
 | `delivery.visual_labels` | Непустой список меток без учёта регистра. По умолчанию ui, ux, visual. Также учитываются слова про экран, интерфейс, макет, виджет и кнопку. |
 | `delivery.max_tasks` | От 1 до 8 подзадач у лида, по умолчанию 4. |
 | `delivery.preview_url` | Для внешнего стенда вне G1 задаётся вместе с `health_url`. |
 | `delivery.health_url` | HTTPS-адрес JSON с версией внешнего стенда. Для G1 оба поля опускаются. |
 | `delivery.prices` | Необязательный словарь по точному имени модели. Для модели нужны `input` и `output` в USD за миллион соответствующих токенов. Без подтверждённых тарифов оставьте `{}`. |
 
-В `engine.files` указывают от 1 до 24 обычных неисполняемых текстовых файлов в `lib/`, `src/`, `docs/`, `test/` и `tests/`. Для полного цикла нужны как минимум два файла. Пути в `test/` и `tests/` доступны для записи только автору тестов. Исполнители делят остальные пути без пересечений. Все роли получают данные в JSON и работают без инструментов. Патчи применяются к проверенному SHA через Git blobs. Переименования, добавление новых файлов и изменения служебных путей этим адаптером не поддерживаются.
+В `engine.files` указывают от 1 до 24 путей или масок в `lib/`, `src/`, `docs/`, `test/` и `tests/`. Подходят обычные неисполняемые текстовые файлы с расширениями `dart`, `py`, `js`, `ts`, `tsx`, `md`, `txt`. Для полного цикла нужны и исходники, и тесты. Пути в `test/` и `tests/` доступны только задачам с ролью `test`. Каждый путь в плане принадлежит одной задаче. Все роли работают без инструментов. Патчи применяются к проверенному SHA через Git blobs. Удаление, переименование и изменение служебных путей (`.github/`, `.fabric.yaml`, `AGENTS.md`, `tool/`) невозможны: это проверяет код, а не конфигурация.
 
 ### Контракт стенда
 

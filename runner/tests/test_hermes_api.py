@@ -175,8 +175,8 @@ class Routing(unittest.TestCase):
         import yaml
         root = Path(__file__).resolve().parents[2]
         jobs = yaml.safe_load((root / '.github/workflows/agent.yml').read_text())['jobs']
-        self.assertIn("!= 'hermes-api'", jobs['agent']['if'])
-        self.assertIn("!= 'hermes-api'", jobs['publish']['if'])
+        self.assertIn("remote != 'true'", jobs['agent']['if'])
+        self.assertIn("remote != 'true'", jobs['publish']['if'])
         self.assertEqual(jobs['remote-publish']['needs'], ['remote-propose', 'remote-check'])
         self.assertNotIn('environment', jobs['remote-check'])
         for name in ['remote-propose', 'remote-check', 'remote-publish']:
@@ -198,10 +198,12 @@ class Compatibility(unittest.TestCase):
         import base64
         import design
         template = (design.ROOT / 'templates/g1/fabric-design.yml').read_bytes()
-        legacy = b''.join(line for line in template.splitlines(keepends=True) if b'HERMES_API_' not in line)
+        legacy = b''.join(line for line in template.splitlines(keepends=True)
+                          if b'HERMES_API_' not in line and b'FABRIC_GATEWAY_' not in line)
+        legacy = legacy.replace(b'timeout-minutes: 30', b'timeout-minutes: 15')
         content = base64.b64encode(legacy.replace(b'FABRIC_COMMIT_SHA', b'a'*40)).decode()
         api = lambda *args: dict(type='file', encoding='base64', content=content)
         design.verify_workflow(api, 'b'*40)
         with self.assertRaises(GateError):
-            design.verify_workflow(api, 'b'*40, hermes=True)
+            design.verify_workflow(api, 'b'*40, current=True)
         self.assertIn('Hermes', design.provider_label({'api': 'hermes-api', 'base_url': ''}))

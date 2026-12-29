@@ -13,9 +13,9 @@ class Remote(unittest.TestCase):
         data = template.replace(b'FABRIC_COMMIT_SHA', b'a'*40)
         api = Mock(return_value=dict(type='file', encoding='base64', content=base64.b64encode(data).decode()))
         with patch.dict('os.environ', FABRIC_REF='b'*40), self.assertRaises(design.GateError):
-            design.verify_workflow(api, 'c'*40, hermes=True)
+            design.verify_workflow(api, 'c'*40, current=True)
         with patch.dict('os.environ', FABRIC_REF='a'*40):
-            design.verify_workflow(api, 'c'*40, hermes=True)
+            design.verify_workflow(api, 'c'*40, current=True)
         workflow = (design.ROOT.parent/'.github/workflows/dispatch.yml').read_text().split('- name: Tick')[-1]
         self.assertIn('FABRIC_REF: ${{ inputs.fabric_ref }}', workflow)
 

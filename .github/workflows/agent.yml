@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       engine_name: ${{ steps.cfg.outputs.engine_name }}
+      remote: ${{ steps.cfg.outputs.remote }}
       job_timeout_minutes: ${{ steps.cfg.outputs.job_timeout_minutes }}
       delivery: ${{ steps.cfg.outputs.delivery }}
     steps:
@@ -62,7 +63,7 @@ jobs:
         run: python3 fabric/runner/fabric_config.py product/.fabric.yaml --github-output >> "$GITHUB_OUTPUT"
 
   agent:
-    if: needs.config.outputs.engine_name != 'hermes-api' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: needs.config.outputs.remote != 'true' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     needs: config
@@ -119,10 +120,11 @@ jobs:
 
   remote-propose:
     needs: config
-    if: needs.config.outputs.engine_name == 'hermes-api' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: needs.config.outputs.remote == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ fromJSON(needs.config.outputs.job_timeout_minutes) }}
-    environment: fabric-hermes
+    # Ключ шлюза и ключ Hermes лежат в разных Environment: выбранный движок не видит чужой.
+    environment: ${{ needs.config.outputs.engine_name == 'gateway' && 'fabric-models' || 'fabric-hermes' }}
     outputs:
       head: ${{ steps.bundle.outputs.head }}
       check: ${{ steps.bundle.outputs.check }}
@@ -153,6 +155,9 @@ jobs:
         env:
           HERMES_API_URL: ${{ vars.HERMES_API_URL }}
           HERMES_API_TOKEN: ${{ secrets.HERMES_API_TOKEN }}
+          FABRIC_GATEWAY_HOST: ${{ vars.FABRIC_GATEWAY_HOST }}
+          FABRIC_GATEWAY_KNOWN_HOSTS: ${{ vars.FABRIC_GATEWAY_KNOWN_HOSTS }}
+          FABRIC_GATEWAY_KEY: ${{ secrets.FABRIC_GATEWAY_KEY }}
         run: python3 -Es fabric/runner/remote_develop.py infer
       - id: bundle
         env:
@@ -290,7 +295,7 @@ jobs:
 
   publish:
     needs: [config, agent, cli-check]
-    if: ${{ !cancelled() && needs.config.result == 'success' && needs.config.outputs.engine_name != 'hermes-api' }}
+    if: ${{ !cancelled() && needs.config.result == 'success' && needs.config.outputs.remote != 'true' }}
     runs-on: ubuntu-24.04
     environment: fabric-agent
     timeout-minutes: 10

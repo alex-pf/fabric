@@ -21,7 +21,7 @@ jobs:
   design:
     if: github.repository == 'alex-pf/g1' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     environment: fabric-design
     steps:
       - name: Fetch reviewed Fabric only
@@ -43,6 +43,9 @@ jobs:
         run: python3 -Es runner/hosted_design.py prepare
       - name: Generate text without tools
         env:
+          FABRIC_GATEWAY_HOST: ${{ vars.FABRIC_GATEWAY_HOST }}
+          FABRIC_GATEWAY_KNOWN_HOSTS: ${{ vars.FABRIC_GATEWAY_KNOWN_HOSTS }}
+          FABRIC_GATEWAY_KEY: ${{ secrets.FABRIC_GATEWAY_KEY }}
           HERMES_API_URL: ${{ vars.HERMES_API_URL }}
           HERMES_API_TOKEN: ${{ secrets.HERMES_API_TOKEN }}
           OPENAI_KEY_FOR_DEVELOPER: ${{ secrets.OPENAI_KEY_FOR_DEVELOPER }}

@@ -1,4 +1,4 @@
-# Диспетчер доски продукта (ADR-0004). Вызывается обёрткой продукта fabric-dispatch.yml по расписанию:
+# Диспетчер доски продукта (ADR-0004). Вызывается обёрткой продукта fabric-dispatch.yml по событиям и по расписанию:
 #   uses: alex-pf/fabric/.github/workflows/dispatch.yml@<SHA>  with: {fabric_ref: <тот же SHA>}
 name: Fabric dispatch (reusable)
 
@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   dispatch:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["schedule", "workflow_dispatch", "workflow_run", "issue_comment"]'), github.event_name)
     runs-on: ubuntu-24.04
     environment: fabric-agent
     timeout-minutes: 10

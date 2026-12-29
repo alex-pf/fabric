@@ -153,10 +153,10 @@ class Adapters(unittest.TestCase):
             prompt = Path(tmp) / 'p.md'
             prompt.write_text('hello')
             base = {'PATH': f'{bin_dir}:/usr/bin:/bin', 'FABRIC_PROMPT_FILE': str(prompt), 'FABRIC_WORKDIR': tmp,
-                    'FABRIC_MODEL': 'kimi-k2', 'FABRIC_TIMEOUT_SEC': '30', 'LLM_API_KEY': 'sk-secret-xyz',
-                    'LLM_BASE_URL': 'https://api.kimi.com/coding',
+                    'FABRIC_MODEL': 'demo-k2', 'FABRIC_TIMEOUT_SEC': '30', 'LLM_API_KEY': 'sk-secret-xyz',
+                    'LLM_BASE_URL': 'https://api.example.com/coding',
                     'RUNNER_TEMP': tmp}
-            for cli, extra in (('hermes', {'FABRIC_PROVIDER': 'kimi-coding'}), ('codex', {})):
+            for cli, extra in (('hermes', {'FABRIC_PROVIDER': 'openrouter'}), ('codex', {})):
                 with self.subTest(cli=cli):
                     record.write_text('')
                     proc = subprocess.run(['bash', str(REPO_ENGINES / cli / 'run.sh')], env=dict(base, **extra),
@@ -168,12 +168,12 @@ class Adapters(unittest.TestCase):
                             self.assertNotIn('sk-secret-xyz', line)
                     self.assertIn('stdin=sk-secret-xyz', lines)   # ключ уходит в CLI только через stdin
                     self.assertIn('env-key=', lines)              # и не остаётся в env агента
-                    run_args = [line for line in lines if line.startswith('args:') and 'kimi-k2' in line]
+                    run_args = [line for line in lines if line.startswith('args:') and 'demo-k2' in line]
                     self.assertEqual(len(run_args), 1)
                     if cli == 'hermes':
-                        self.assertIn('auth add kimi-coding --type api-key', lines[0])
-                        self.assertIn('--provider kimi-coding', run_args[0])
-                        self.assertIn('--base-url https://api.kimi.com/coding', run_args[0])
+                        self.assertIn('auth add openrouter --type api-key', lines[0])
+                        self.assertIn('--provider openrouter', run_args[0])
+                        self.assertIn('--base-url https://api.example.com/coding', run_args[0])
 
 
 if __name__ == '__main__':

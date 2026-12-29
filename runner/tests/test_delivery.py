@@ -13,7 +13,7 @@ import design
 import fabric_config as fc
 
 CONFIG = dict(version=1, board='PVT_abcd', stages=['design', 'develop'], humans=['owner', 'editor'],
-              checks=['python3 -m unittest'], engine=dict(name='hermes-api', model='dev',
+              checks=['python3 -m unittest'], engine=dict(name='gateway', model='dev', lead='boss', reviewer='critic',
               files=['lib/a.py', 'lib/b.py', 'tests/test_a.py']),
               delivery=dict(preview_url='https://preview.example.org/{issue}/',
                             health_url='https://preview.example.org/{issue}/version.json'))
@@ -21,6 +21,18 @@ CONFIG = dict(version=1, board='PVT_abcd', stages=['design', 'develop'], humans=
 
 def config(**kwargs):
     return fc.parse(dict(CONFIG, delivery={**CONFIG['delivery'], **kwargs}))
+
+
+def reply_doc(reply):
+    """Ответ роли в том виде, в каком его даёт модель: разработчики — блоками файлов, остальные — JSON."""
+    import json
+    if set(reply) == {'write'}:
+        return '\n'.join(f'=== FILE: {p} ===\n{body}\n=== END FILE ===' for p, body in reply['write'].items())
+    return json.dumps(reply, ensure_ascii=False)
+
+
+def task(role, goal, *files, context=()):
+    return dict(role=role, goal=goal, files=list(files), context=list(context))
 
 
 class Contract(unittest.TestCase):
@@ -69,8 +81,8 @@ class Discussion(unittest.TestCase):
         return design.collect(self.api, '1', 'a'*40)
 
     def test_existing_g1_worker_rebuilds_same_version_without_delivery(self):
-        # b76f209 hashes exactly these fields on the current Kimi contract.
-        old = dict(CONFIG, humans=['owner'], design=dict(api='anthropic-messages', model='kimi-k2-thinking'))
+        # b76f209 hashes exactly these fields on the contract without delivery.
+        old = dict(CONFIG, humans=['owner'], design=dict(api='anthropic-messages', model='demo-model'))
         del old['delivery']
         with patch.object(design, 'product_config', return_value=fc.parse(old)):
             version, _, _ = self.collect()
@@ -121,87 +133,118 @@ class Team(unittest.TestCase):
         import team
         self.team = team
         self.context = dict(issue=dict(number=7, body='условия', design='AC1: кнопка', discussion=[]),
-                            base_sha='f'*40, files={'lib/a.py':'a', 'lib/b.py':'b', 'tests/test_a.py':'test'},
+                            base_sha='f'*40, files={'lib/a.py':'a\n', 'lib/b.py':'b\n', 'tests/test_a.py':'test\n'},
                             criteria={'AC1':'кнопка'}, state={})
-        self.plan = dict(tasks=[dict(goal='A', files=['lib/a.py']), dict(goal='B', files=['lib/b.py'])])
-        self.responses = [self.plan, {'replace':{'lib/a.py':'A'}}, {'replace':{'lib/b.py':'B'}},
-                          {'replace':{'tests/test_a.py':'assert A'}}]
+        self.plan = dict(tasks=[task('code', 'A', 'lib/a.py'), task('code', 'B', 'lib/b.py', context=['lib/a.py']),
+                                task('test', 'T', 'tests/test_a.py', context=['lib/b.py'])])
+        self.responses = [self.plan, dict(write={'lib/a.py':'A'}), dict(write={'lib/b.py':'B'}),
+                          dict(write={'tests/test_a.py':'assert A'})]
         self.calls = []
 
-    def step(self, responses, **limits):
-        import json
+    def step(self, responses, *, engine=None, **limits):
         replies = iter(responses)
         def run(model, instructions, source):
-            self.calls.append((instructions, json.loads(source)))
-            return dict(generation=f'run_{len(self.calls):032x}', model=model, doc=json.dumps(next(replies)))
-        cfg = fc.parse(dict(CONFIG, limits=limits))
+            self.calls.append((model, instructions, source))
+            reply = next(replies)
+            doc = reply if isinstance(reply, str) else reply_doc(reply)
+            return dict(generation=f'gw_{len(self.calls):032x}', model=model, doc=doc)
+        cfg = fc.parse(dict(CONFIG, limits=limits, **({'engine': engine} if engine else {})))
         result = self.team.execute(cfg, copy.deepcopy(self.context), run)
         self.context['files'].update(result['replace'])
         self.context['state'] = result['state']
         return result
 
-    def test_isolated_roles_then_checked_coverage_and_lead(self):
+    def roles(self, result):
+        return [e['role'] for e in result['events']]
+
+    def test_roles_use_their_models_and_see_only_their_scope(self):
         first = self.step(self.responses)
-        self.assertEqual([e['role'] for e in first['events']], ['lead-plan','implementer','implementer','tester'])
-        self.assertEqual(self.calls[2][1]['files']['lib/a.py'], 'a')
-        self.assertEqual(self.calls[3][1]['files']['lib/a.py'], 'A')
+        self.assertEqual(self.roles(first), ['lead-plan', 'implementer', 'implementer', 'tester'])
+        self.assertEqual([c[0] for c in self.calls], ['boss', 'dev', 'dev', 'dev'])
+        self.assertNotIn('lib/b.py', self.calls[1][2])
+        self.assertIn('=== FILE: lib/a.py ===\nA\n', self.calls[2][2])
+        self.assertIn('=== FILE: lib/b.py ===\nB\n', self.calls[3][2])
         self.assertEqual(first['state']['phase'], 'check')
         self.team.checked(first['state'], True, 'passed')
         accepted = self.step([dict(covered=True, evidence={'AC1':'test_button'}), dict(accept=True, reason='ok')])
-        self.assertEqual([e['role'] for e in accepted['events']], ['coverage','lead-review'])
+        self.assertEqual(self.roles(accepted), ['coverage', 'lead-review'])
+        self.assertEqual([c[0] for c in self.calls[-2:]], ['critic', 'boss'])
         self.assertEqual(accepted['state']['phase'], 'accepted')
-        self.assertIn('test_button', str(self.calls[-1]))
+        self.assertIn('test_button', self.calls[-1][2])
 
-    def test_resume_same_subtask_and_rework_with_fresh_calls(self):
-        partial = self.step(self.responses[:2]+[dict(question='Что с B?')])
-        self.assertEqual(partial['question'], 'Что с B?')
-        self.assertEqual(partial['replace'], {'lib/a.py':'A'})
-        self.context['issue']['discussion'].append('Ответ')
-        done = self.step(self.responses[2:])
-        self.assertEqual(done['events'][0]['role'], 'implementer')
-        self.assertEqual(self.calls[-2][1]['task']['goal'], 'B')
-        self.assertIn('Ответ', str(self.calls[-2]))
-        self.team.checked(done['state'], False, 'syntax error')
-        fixed = self.step([dict(replace={'lib/a.py':'A2'}), dict(replace={'lib/b.py':'B2'})])
-        self.assertIn('syntax error', str(self.calls[-1]))
+    def test_red_checks_and_review_notes_return_to_lead(self):
+        state = self.step(self.responses)['state']
+        self.team.checked(state, False, 'syntax error')
+        fixed = self.step([dict(tasks=[task('test', 'fix', 'tests/test_a.py')]), dict(write={'tests/test_a.py':'assert A2'})])
+        self.assertEqual(self.roles(fixed), ['lead-plan', 'tester'])
+        self.assertIn('syntax error', self.calls[-2][2])
         self.assertEqual(fixed['state']['round'], 1)
         self.team.checked(fixed['state'], True, 'passed')
         gaps = self.step([dict(covered=False, evidence={'AC1':'нет регрессии'}),
-                          dict(replace={'tests/test_a.py':'assert A2'})])
-        self.assertEqual([e['role'] for e in gaps['events']], ['coverage','tester'])
-        self.assertEqual(gaps['state']['phase'], 'check')
+                          dict(tasks=[task('code', 'x', 'lib/a.py')]), dict(write={'lib/a.py':'A3'})])
+        self.assertEqual(self.roles(gaps), ['coverage', 'lead-plan', 'implementer'])
+        self.assertIn('нет регрессии', self.calls[-2][2])
         self.team.checked(gaps['state'], True, 'passed')
         stopped = self.step([dict(covered=True, evidence={'AC1':'test'}), dict(accept=False, reason='нет B')])
-        self.assertTrue(stopped['question'])
+        self.assertIn('нет B', stopped['question'])
         self.assertNotEqual(stopped['state']['phase'], 'accepted')
 
-    def test_role_boundaries_and_incomplete_verdict(self):
-        for replies in [[dict(tasks=[])], [dict(tasks=self.plan['tasks']*2)],
-                        [self.plan, dict(replace={'lib/b.py':'bad'})],
-                        self.responses[:3]+[dict(replace={'lib/a.py':'bad'})]]:
-            with self.assertRaises(design.GateError):
-                self.step(replies)
+    def test_new_files_need_a_mask(self):
+        plan = dict(tasks=[task('code', 'N', 'lib/new/moon.py'), task('test', 'T', 'tests/test_moon.py', context=['lib/new/moon.py'])])
+        masked = dict(CONFIG['engine'], files=['lib/**', 'tests/**'])
+        result = self.step([plan, dict(write={'lib/new/moon.py':'m'}), dict(write={'tests/test_moon.py':'t'})], engine=masked)
+        self.assertEqual(result['replace'], {'lib/new/moon.py':'m\n', 'tests/test_moon.py':'t\n'})
+        self.context['state'] = {}
+        with self.assertRaisesRegex(design.GateError, 'не разрешён'):
+            self.step([plan]*3)
+
+    def test_malformed_answers_are_retried_with_reason_and_counted(self):
+        broken = 'вот файл:\nA'
+        result = self.step([self.plan, broken, dict(write={'lib/b.py':'чужой'}), dict(write={'lib/a.py':'A'}),
+                            *self.responses[2:]])
+        self.assertEqual(self.roles(result).count('implementer'), 4)
+        self.assertIn('Прошлый ответ отклонён', self.calls[2][2])
+        self.assertEqual(result['replace']['lib/a.py'], 'A\n')
+        self.assertEqual(result['replace']['lib/b.py'], 'B\n')
+
+    def test_failed_developer_does_not_lose_the_run(self):
+        result = self.step([self.plan, 'x', 'x', 'x', *self.responses[2:]])
+        self.assertNotIn('lib/a.py', result['replace'])
+        self.assertIn('lib/a.py', result['state']['failed'][0])
+        self.assertEqual(result['state']['phase'], 'check')
+
+    def test_fences_are_removed_and_plan_boundaries_enforced(self):
+        self.assertEqual(self.team.parse_files('=== FILE: lib/a.py ===\n```python\nx = 1\n```\n=== END FILE ===',
+                                               self.plan['tasks'][0], {}), {'lib/a.py':'x = 1\n'})
+        good = self.plan['tasks']
+        for bad in ([], good*2, good[:2], [dict(good[0], role='test'), good[2]], [dict(good[0], files=['.github/x.yml']), good[2]],
+                    [dict(good[0], files=['lib/../x.py']), good[2]], [dict(good[0], context=['lib/none.py']), good[2]]):
+            with self.subTest(bad=bad), self.assertRaises(design.GateError):
+                self.team.plan_tasks(dict(tasks=bad), self.context['files'], CONFIG['engine']['files'], 4, first=True)
+
+    def test_incomplete_verdict_never_passes(self):
         state = self.step(self.responses)['state']
         self.team.checked(state, True, 'passed')
         for verdict in [dict(covered=True, evidence={}), dict(covered='true', evidence={'AC1':'x'}),
                         dict(covered=True, evidence={'AC1':' '})]:
             with self.assertRaises(design.GateError):
-                self.step([verdict])
+                self.step([verdict]*3)
 
-    def test_repair_after_limit_allows_unchanged_files_and_new_checks(self):
+    def test_limit_asks_human_then_lead_replans(self):
         state = self.step(self.responses)['state']
         self.team.checked(state, False, 'broken test')
         self.assertTrue(self.step([], fix_rounds=0)['question'])
-        result = self.step([dict(replace={}), dict(replace={}),
-                            dict(replace={'tests/test_a.py':'fixed test'})], fix_rounds=0)
+        result = self.step([dict(tasks=[task('test', 'fix', 'tests/test_a.py')]), dict(write={'tests/test_a.py':'fixed'})],
+                           fix_rounds=0)
         self.assertEqual(result['state']['phase'], 'check')
 
-    def test_generation_cannot_be_reused_after_pause(self):
-        first = self.step([self.plan, dict(question='нужна помощь')])
+    def test_lead_question_pauses_and_generation_cannot_be_reused(self):
+        first = self.step([dict(question='нужна помощь')])
+        self.assertEqual((first['question'], first['state']['phase']), ('нужна помощь', 'plan'))
         self.context['used'] = [e['id'] for e in first['events']]
         self.calls.clear()
         with self.assertRaises(design.GateError):
-            self.step(self.responses[1:])
+            self.step(self.responses)
 
 
 class Preview(unittest.TestCase):

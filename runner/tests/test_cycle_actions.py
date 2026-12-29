@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import delivery
 import design
 import remote_develop as dev
-from test_delivery import CONFIG
+from test_delivery import CONFIG, reply_doc, task
 import test_design
 
 
@@ -39,7 +39,8 @@ class Actions(unittest.TestCase):
         self.comments, self.prs, self.calls = [], [], []
         self.say('pfbot13', '<!-- fabric:design:v3 ' + 'c'*64 + ' -->\n**Design**\n\n'+test_design.Validate().doc())
         self.run_id = 100
-        self.plan = dict(tasks=[dict(goal='A', files=['lib/a.py']), dict(goal='B', files=['lib/b.py'])])
+        self.plan = dict(tasks=[task('code', 'A', 'lib/a.py'), task('code', 'B', 'lib/b.py'),
+                                task('test', 'T', 'tests/test_a.py', context=['lib/a.py'])])
 
     @staticmethod
     def git(cwd, *args):
@@ -83,15 +84,15 @@ class Actions(unittest.TestCase):
             self.say('pfbot13', f'<!-- fabric:dispatch {rid} 2026-03-01T12:00:00Z -->\n<!-- fabric:grant 1 -->')
         replies = iter(responses)
         def run(model, instructions, source):
-            self.calls.append(json.loads(source))
-            return dict(generation=f'run_{len(self.calls):032x}', model=model, doc=json.dumps(next(replies)))
+            self.calls.append(source)
+            return dict(generation=f'gw_{len(self.calls):032x}', model=model, doc=reply_doc(next(replies)))
         tmp = self.root/rid
         tmp.mkdir()
         env = dict(GITHUB_REPOSITORY='alex-pf/g1', GITHUB_SHA=self.sha, GITHUB_REF='refs/heads/main',
                    GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_ATTEMPT='1', RUNNER_TEMP=str(tmp),
                    GITHUB_RUN_ID=rid, GH_TOKEN='fixture', ISSUE='7', GITHUB_OUTPUT=str(tmp/'outputs'))
         with patch.dict(os.environ, env, clear=True), patch.object(dev, 'GitHub', return_value=self), \
-                patch.object(dev.hermes_api, 'run', side_effect=run), \
+                patch.object(dev.gateway, 'run', side_effect=run), \
                 patch.object(design, 'collect', return_value=('c'*64, {'критерии':{'AC1':'работает'}}, [])):
             proposal = self.clone('proposal'+rid)
             for mode in ('prepare', 'infer', 'bundle'):
@@ -111,27 +112,28 @@ class Actions(unittest.TestCase):
             return delivery.checkpoint(self.comments[-1]['body'])
 
     def test_real_red_green_then_lead_and_preview(self):
-        first = self.cycle([self.plan, dict(replace={'lib/a.py':'x=0'}), dict(question='Какой B?')])
-        self.assertEqual(first['phase'], 'implement')
+        first = self.cycle([dict(question='Какой B?')])
+        self.assertEqual(first['phase'], 'plan')
         self.assertTrue(self.comments[-1]['body'].startswith('<!-- fabric:needs-human -->'))
         self.say('stranger', 'spoof')
         with self.assertRaises(design.GateError):
             self.cycle([])
         self.say('editor', 'B=2')
-        test = 'import unittest\nfrom lib.a import x\nclass Test(unittest.TestCase):\n def test_x(self): self.assertEqual(x,1)\n'
-        red = self.cycle([dict(replace={'lib/b.py':'b=2'}), dict(replace={'tests/test_a.py':test})])
+        test = 'import unittest\nfrom lib.a import x\nclass Test(unittest.TestCase):\n def test_x(self): self.assertEqual(x,1)'
+        red = self.cycle([self.plan, dict(write={'lib/a.py':'x=0'}), dict(write={'lib/b.py':'b=2'}),
+                          dict(write={'tests/test_a.py':test})])
         self.assertEqual(red['phase'], 'repair')
-        self.assertIn('B=2', str(self.calls[-1]))
-        self.assertNotIn('spoof', str(self.calls[-1]))
-        green = self.cycle([dict(replace={'lib/a.py':'x=1'}), dict(replace={})])
+        self.assertIn('B=2', self.calls[1])
+        self.assertNotIn('spoof', self.calls[1])
+        green = self.cycle([dict(tasks=[task('code', 'x', 'lib/a.py')]), dict(write={'lib/a.py':'x=1'})])
         self.assertEqual(green['phase'], 'coverage')
         self.assertEqual(self.prs, [])
-        self.assertIn('AssertionError', str(self.calls[-1]))
+        self.assertIn('AssertionError', self.calls[-2])
         ready = self.cycle([dict(covered=True, evidence={'AC1':'test_x'}), dict(accept=True, reason='верно')])
         self.assertEqual(ready['phase'], 'preview')
         self.assertEqual(ready['head'], green['head'])
         self.assertEqual(self.git(self.origin,'rev-parse','feature/7-delivery'), green['head'])
-        self.assertEqual(self.git(self.origin,'rev-parse',green['head']+'^^'), first['head'])
+        self.assertEqual(self.git(self.origin,'rev-parse',green['head']+'^'), red['head'])
         self.assertEqual(len(self.prs), 1)
         self.assertIn('test_x', self.prs[0]['body'])
         self.assertIn('Closes #7', self.prs[0]['body'].splitlines())
@@ -146,8 +148,8 @@ class Actions(unittest.TestCase):
 
     def test_pr_transport_failure_does_not_repeat_paid_review(self):
         test = 'import unittest\nfrom lib.a import x\nclass Test(unittest.TestCase):\n def test_x(self): self.assertEqual(x,1)\n'
-        state = self.cycle([self.plan, dict(replace={'lib/a.py':'x=1'}), dict(replace={'lib/b.py':'b=2'}),
-                            dict(replace={'tests/test_a.py':test})])
+        state = self.cycle([self.plan, dict(write={'lib/a.py':'x=1'}), dict(write={'lib/b.py':'b=2'}),
+                            dict(write={'tests/test_a.py':test})])
         self.assertEqual(state['phase'], 'coverage')
         with patch.object(delivery, 'publish_pr', side_effect=TimeoutError), self.assertRaises(TimeoutError):
             self.cycle([dict(covered=True, evidence={'AC1':'test_x'}), dict(accept=True, reason='ok')])
@@ -157,11 +159,11 @@ class Actions(unittest.TestCase):
         self.assertEqual(len(self.prs), 1)
 
     def test_history_blocks_replayed_role_response_from_previous_run(self):
-        self.cycle([self.plan, dict(question='Что сделать?')])
+        self.cycle([dict(question='Что сделать?')])
         self.say('owner', 'реализуй')
         self.calls.clear()
         with self.assertRaisesRegex(design.GateError, 'повторно'):
-            self.cycle([dict(replace={'lib/a.py':'x=1'})])
+            self.cycle([self.plan])
 
 
 class Isolation(unittest.TestCase):

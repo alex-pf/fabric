@@ -29,12 +29,16 @@ LIMIT_DEFAULTS = {
     'quota_backoff_minutes': 30,
 }
 LIMIT_MIN = {'fix_rounds': 0}  # остальные лимиты — строго положительные
-DESIGN_APIS = ('openai', 'anthropic-messages', 'openai-compatible', 'hermes-api')
+DESIGN_APIS = ('openai', 'anthropic-messages', 'openai-compatible', 'hermes-api', 'gateway')
+REMOTE = ('hermes-api', 'gateway')  # отдельная джоба без checkout продукта у модели
 DESIGN_DEFAULT = {'api': 'openai', 'model': 'gpt-6.2-sol', 'base_url': '', 'max_completion_tokens': 8192}
 HTTPS = re.compile(r'https://[A-Za-z0-9.-]+(?::\d+)?(?:/[A-Za-z0-9._~/-]*)?')
 JOB_MARGIN_MINUTES = 15  # запас джобы сверх таймаута движка: setup, проверки, публикация
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})')
+SOURCE = re.compile(r'(?:lib|src|test|tests|docs)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:dart|py|js|ts|tsx|md|txt)')
+MASK = re.compile(r'(?:lib|src|test|tests|docs)/(?:[A-Za-z0-9_-]+/)*\*\*')
+MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
 BOARD = re.compile(r'PVT_[A-Za-z0-9_-]{4,64}')
 
 
@@ -49,6 +53,8 @@ class Engine:
     provider: str = ''
     reasoning: str = ''
     files: tuple[str, ...] = ()
+    lead: str = ''       # gateway: планирует и принимает; пусто — model
+    reviewer: str = ''   # gateway: независимое ревью; пусто — lead
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,6 +74,17 @@ class Config:
     @property
     def job_timeout_minutes(self) -> int:
         return self.limits['timeout_minutes'] + JOB_MARGIN_MINUTES
+
+
+def is_test(path: str) -> bool:
+    return path.startswith(('test/', 'tests/'))
+
+
+def matches(path: str, patterns) -> bool:
+    """Путь разрешён явно или маской `каталог/**`. Служебные файлы не подходят ни под одну маску."""
+    if not isinstance(path, str) or len(path) > 240 or not SOURCE.fullmatch(path) or path.endswith('/AGENTS.md'):
+        return False
+    return any(path == p or p.endswith('/**') and path.startswith(p[:-2]) for p in patterns)
 
 
 def _mapping(value, where: str, required: set[str], optional: set[str]) -> dict:
@@ -105,9 +122,9 @@ def delivery_config(raw, engine, stages):
     cfg = _mapping(raw, 'delivery', set(), urls | {'max_tasks', 'visual_labels', 'prices'})
     if urls & cfg.keys() and not urls <= cfg.keys():
         raise ConfigError('delivery: для внешнего стенда нужны оба URL')
-    if engine.name != 'hermes-api' or stages != STAGES:
-        raise ConfigError('delivery: нужны hermes-api и stages: [design, develop]')
-    if len({p.startswith(('test/', 'tests/')) for p in engine.files}) != 2:
+    if engine.name not in REMOTE or stages != STAGES:
+        raise ConfigError('delivery: нужны gateway или hermes-api и stages: [design, develop]')
+    if len({is_test(p) for p in engine.files}) != 2:
         raise ConfigError('delivery: нужны и исходники, и тесты в engine.files')
     result = {}
     for key in sorted(urls & cfg.keys()):
@@ -139,21 +156,24 @@ def parse(data, engines_dir: Path = ENGINES) -> Config:
                    {'setup', 'limits', 'design', 'delivery', 'trusted_authors'})
     if type(top['version']) is not int or top['version'] != 1:
         raise ConfigError('version: поддерживается только 1')
-    eng = _mapping(top['engine'], 'engine', {'name', 'model'}, {'provider', 'reasoning', 'files'})
+    eng = _mapping(top['engine'], 'engine', {'name', 'model'}, {'provider', 'reasoning', 'files', 'lead', 'reviewer'})
     name = _text(eng['name'], 'engine.name', NAME)
     files = ()
-    if name == 'hermes-api':  # отдельная джоба, а не CLI внутри продукта
+    if name != 'gateway' and {'lead', 'reviewer'} & eng.keys():
+        raise ConfigError('engine: роли lead и reviewer доступны только для gateway')
+    if name in REMOTE:  # отдельная джоба, а не CLI внутри продукта
         if 'provider' in eng or 'reasoning' in eng:
-            raise ConfigError('engine: hermes-api использует только выделенный openai-codex')
+            raise ConfigError(f'engine: {name} не принимает provider и reasoning')
         files = _texts(eng.get('files'), 'engine.files', allow_empty=False,
-                       pattern=re.compile(r'(?:lib|src|test|tests|docs)/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:dart|py|js|ts|tsx|md|txt)'))
+                       pattern=re.compile(f'{SOURCE.pattern}|{MASK.pattern}') if name == 'gateway' else SOURCE)
         if len(files) > 24 or any(len(f) > 240 or f.endswith('/AGENTS.md') for f in files):
             raise ConfigError('engine.files: превышен лимит или служебный файл')
     elif 'files' in eng:
-        raise ConfigError('engine.files: только для hermes-api')
+        raise ConfigError('engine.files: только для gateway и hermes-api')
     elif not (engines_dir / name / 'run.sh').is_file():
         raise ConfigError(f'engine.name: нет адаптера engines/{name}/run.sh')
-    engine = Engine(name=name, files=files, model=_text(eng['model'], 'engine.model'),
+    roles = {k: _text(eng[k], 'engine.' + k, MODEL) for k in ('lead', 'reviewer') if k in eng}
+    engine = Engine(name=name, files=files, model=_text(eng['model'], 'engine.model'), **roles,
                     provider=_text(eng['provider'], 'engine.provider') if 'provider' in eng else '',
                     reasoning=_text(eng['reasoning'], 'engine.reasoning') if 'reasoning' in eng else '')
     stages = _texts(top['stages'], 'stages', allow_empty=False)
@@ -172,8 +192,8 @@ def parse(data, engines_dir: Path = ENGINES) -> Config:
         if raw['api'] not in DESIGN_APIS:
             raise ConfigError(f'design.api: доступны {", ".join(DESIGN_APIS)}')
         design.update(api=raw['api'], model=_text(raw['model'], 'design.model'), base_url='')
-        if raw['api'] == 'hermes-api' and 'base_url' in raw:
-            raise ConfigError('design.base_url: для hermes-api адрес задаёт только Environment')
+        if raw['api'] in REMOTE and 'base_url' in raw:
+            raise ConfigError(f'design.base_url: для {raw["api"]} адрес задаёт только Environment')
         if 'base_url' in raw:
             design['base_url'] = _text(raw['base_url'], 'design.base_url', HTTPS).rstrip('/')
         elif raw['api'] == 'openai-compatible':
@@ -219,6 +239,7 @@ def github_output(cfg: Config) -> str:
         'board': cfg.board,
         'delivery': str(cfg.delivery is not None).lower(),
         'engine_name': cfg.engine.name,
+        'remote': str(cfg.engine.name in REMOTE).lower(),
         'engine_provider': cfg.engine.provider,
         'engine_model': cfg.engine.model,
         'engine_reasoning': cfg.engine.reasoning,
