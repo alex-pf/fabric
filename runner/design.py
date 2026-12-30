@@ -361,7 +361,7 @@ def collect(api, num, sha, *, load=False, until=None):
     if profile == default_profile():  # прежняя версия контекста OpenAI побайтово
         version = digest(['hosted-openai-design-v3', model_name(), sha, skill, context])
     else:
-        version = digest(['hosted-design-v4', profile, sha, skill, context])
+        version = digest(['hosted-design-v5', profile, skill, context])  # SHA кода уже в «источниках»
     if load:
         sources = {}
         for p, f in files.items():

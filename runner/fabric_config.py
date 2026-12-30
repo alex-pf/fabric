@@ -134,8 +134,8 @@ def delivery_config(raw, engine, stages):
             raise ConfigError('delivery.' + key + ': нужен публичный HTTPS URL без параметров')
         result[key] = value
     limit = cfg.get('max_tasks', 4)
-    if type(limit) is not int or not 1 <= limit <= 8:
-        raise ConfigError('delivery.max_tasks: целое от 1 до 8')
+    if type(limit) is not int or not 1 <= limit <= 12:
+        raise ConfigError('delivery.max_tasks: целое от 1 до 12')
     result['max_tasks'] = limit
     result['visual_labels'] = _texts(cfg.get('visual_labels', ['ui', 'ux', 'visual']), 'delivery.visual_labels',
                                      allow_empty=False)
