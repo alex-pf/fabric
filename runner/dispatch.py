@@ -107,11 +107,12 @@ def read_card(item: dict, comments: list, bot: str, humans: set) -> Card:
 
 class Dispatcher:
     def __init__(self, gh, repo: str, cfg, *, bot: str = 'pfbot13', dry_run: bool = False, design=None,
-                 notify=None, review=None, log=print):
+                 notify=None, review=None, fresh=None, log=print):
         self.rows = []
         self.history_complete = False
         self.items, self.complete = [], False
         self.gh, self.repo, self.cfg, self.bot = gh, repo, cfg, bot
+        self.fresh = fresh  # (номер, ID дизайна, тело) → дизайн соответствует текущим main и постановке
         self.dry_run, self.design, self.notify, self.review, self.log = dry_run, design, notify, review, log
 
     @property
@@ -198,6 +199,9 @@ class Dispatcher:
 
     def requeue(self, card: Card) -> bool | None:
         limits = self.cfg.limits
+        if self.gated and (not card.run_id or card.grant_id != card.design_id):
+            self.log(f'#{card.number}: в In Progress без одобренного запуска — верните карточку в {DESIGN_REVIEW}')
+            return
         if card.quota_after_run:
             reason, label = 'quota', 'квота провайдера, попытка не расходуется'
         else:
@@ -275,6 +279,13 @@ class Dispatcher:
             self.log(f'#{card.number}: нет подтверждённого дизайна для разработки')
             return False
         if self.gated and not self.still_in(card):
+            return False
+        if (self.cfg.delivery and not card.state and self.fresh and not self.dry_run
+                and not self.fresh(card.number, card.design_id, card.design_body)):
+            self.log(f'#{card.number}: main или постановка изменились после дизайна — нужен новый дизайн')
+            self.comment(card.number, f'Fabric: после публикации дизайна изменились main или постановка. '
+                         f'Карточка возвращена в {DESIGN}: новая версия снова придёт на одобрение.')
+            self.move(card, DESIGN)
             return False
         if self.cfg.delivery and card.status == 'In Progress' and (
                 card.state.get('run') != card.run_id or card.state.get('phase') == 'accepted'):
@@ -402,6 +413,10 @@ class Dispatcher:
             errors += self.start_design(cards, paused)
         queue = DESIGN_APPROVED if self.gated else 'Todo'
         todo = resume + [c for c in cards if c.status.lower() == queue.lower() and not c.waiting_human]
+        if self.cfg.delivery and (ahead := self.ahead(items)):
+            # База всех задач — один SHA main: параллельная разработка устарела бы после первого слияния.
+            todo = [c for c in todo if c.number in ahead]
+            self.log('в работе или на приёмке: ' + ', '.join(f'#{n}' for n in sorted(ahead)) + ' — остальные ждут')
         if not todo:
             self.log(f'{queue} пуст — тик без запусков агента')
         elif busy:
@@ -419,6 +434,12 @@ class Dispatcher:
                     break
         return 1 if errors else 0
 
+    @staticmethod
+    def ahead(items: list) -> set:
+        """Открытые задачи от начала разработки до слияния."""
+        return {it['content']['number'] for it in items if it['content'].get('state') != 'CLOSED'
+                and board.status_of(it).lower() in ('in progress', 'need review', 'in review', 'approved')}
+
     def start_design(self, cards: list, paused: bool) -> int:
         """Todo → Design: одна задача за раз, пока предыдущий Design не готов или не ждёт человека."""
         todo = [c for c in cards if c.status == 'Todo' and not c.waiting_human]
@@ -426,6 +447,9 @@ class Dispatcher:
             return 0
         if any(c.status.lower() == DESIGN.lower() and not c.waiting_human for c in cards):
             self.log('Design уже выполняется — Todo ждёт')
+            return 0
+        if self.cfg.delivery and (self.ahead(self.items) or any(c.status in (DESIGN_REVIEW, DESIGN_APPROVED) for c in cards)):
+            self.log('предыдущая задача ещё не слита — Design следующей ждёт, чтобы не устареть')
             return 0
         if paused:
             self.log('пауза по квоте провайдера — Design не стартует')
@@ -462,6 +486,15 @@ def design_hook(gh, repo: str):
             return f'gate: {exc}', ''
         return 'ready', url
     return run
+
+
+def fresh_hook(gh, repo: str):
+    def fresh(number, design_id, body):
+        match = delivery.DESIGN.match(body)
+        if repo != design.REPO or not match:
+            return True  # решает проверка перед расходом в delivery.context
+        return design.collect(gh.rest, str(number), design.main_sha(gh.rest), until=design_id)[0] == match[1]
+    return fresh
 
 
 def mattermost_hooks(repo: str):
@@ -509,7 +542,8 @@ def main() -> int:
     dry = os.environ.get('DRY_RUN', '').lower() in ('1', 'true')
     notify, review = mattermost_hooks(repo)
     dispatcher = Dispatcher(gh, repo, cfg, bot=os.environ.get('FABRIC_BOT_LOGIN', 'pfbot13'), dry_run=dry,
-                            design=design_hook(gh, repo), notify=notify, review=review)
+                            design=design_hook(gh, repo), notify=notify, review=review,
+                            fresh=fresh_hook(gh, repo))
     try:
         return dispatcher.tick()
     finally:

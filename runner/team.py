@@ -212,6 +212,9 @@ def execute(cfg, context, run):
                 state['phase'] = 'check'
                 return result
             state.update(phase='repair', feedback='Разработчики не дали изменений. ' + '; '.join(state['failed'])[:2000])
+        elif phase == 'coverage' and state.get('failed'):
+            # Зелёные проверки не заменяют невыполненную задачу: без неё тестов может просто не быть.
+            state.update(phase='repair', feedback='Не выполнены задачи плана: ' + '; '.join(state['failed'])[:3000])
         elif phase == 'coverage':
             reply = ask('coverage', coverage_reply)
             if reply is None:

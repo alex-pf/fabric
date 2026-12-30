@@ -19,7 +19,7 @@ SKILL = ROOT / 'skills/detailed-design/SKILL.md'
 HEADINGS = ('Цель и границы', 'Критерии приёмки', 'Технические решения', 'План тестов',
             'Риски, конфликты и вопросы')
 READY = 'Статус: готово'
-MAX_BYTES = 500_000  # Не обрезаем документы молча: неполный контекст закрывает ворота.
+MAX_BYTES = 900_000  # Не обрезаем документы молча: неполный контекст закрывает ворота.
 
 
 class GateError(Exception):
@@ -318,7 +318,8 @@ def main_sha(api):
     return sha
 
 
-def collect(api, num, sha, *, load=False):
+def collect(api, num, sha, *, load=False, until=None):
+    """`until` — ID опубликованного дизайна: ответы после него не меняют версию, по которой он одобрен."""
     repo, base, key = REPO, BASE, f'{REPO}#{num}'
     issue = api('GET', f'{base}/issues/{num}')
     if issue['state'] != 'open' or 'pull_request' in issue:
@@ -328,6 +329,8 @@ def collect(api, num, sha, *, load=False):
         raise GateError('автор issue не входит в trusted_authors')
     humans = cfg.humans if cfg else (repo.split('/')[0],)
     comments = handoff.history(api, key)
+    if until is not None:
+        comments = [c for c in comments if c['id'] < until]
     discussion = [c['body'] for c in comments if c['body'].strip() and
                   (c['user']['login'] in humans or c['user']['login'] == 'pfbot13'
                    and c['body'].startswith((CLARIFICATION, handoff.MARK + '\nDesign: ')))]

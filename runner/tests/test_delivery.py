@@ -116,6 +116,14 @@ class Discussion(unittest.TestCase):
         self.assertNotEqual(ver, updated)
         self.assertEqual(ctx['обсуждение'], ['Нужна кнопка'])
 
+    def test_reply_after_design_keeps_approved_version(self):
+        self.comments += [dict(id=1, user={'login':'owner'}, body='Нужна кнопка')]
+        before = self.collect()[0]
+        self.comments += [dict(id=5, user={'login':'pfbot13'}, body='<!-- fabric:design:v3 x'),
+                          dict(id=6, user={'login':'owner'}, body='продолжай')]
+        self.assertNotEqual(self.collect()[0], before)
+        self.assertEqual(design.collect(self.api, '1', 'a'*40, until=5)[0], before)
+
     def test_visual_requires_a_renderable_wireframe_and_no_open_questions(self):
         from test_design import Validate
         doc = Validate().doc()
@@ -212,6 +220,10 @@ class Team(unittest.TestCase):
         self.assertNotIn('lib/a.py', result['replace'])
         self.assertIn('lib/a.py', result['state']['failed'][0])
         self.assertEqual(result['state']['phase'], 'check')
+        self.team.checked(result['state'], True, 'passed')
+        redo = self.step([dict(tasks=[task('code', 'A', 'lib/a.py')]), dict(write={'lib/a.py':'A'})])
+        self.assertEqual(self.roles(redo), ['lead-plan', 'implementer'])
+        self.assertIn('Не выполнены задачи плана', self.calls[-2][2])
 
     def test_fences_are_removed_and_plan_boundaries_enforced(self):
         self.assertEqual(self.team.parse_files('=== FILE: lib/a.py ===\n```python\nx = 1\n```\n=== END FILE ===',
@@ -307,6 +319,39 @@ class Timer(unittest.TestCase):
         self.gh.runs[555] = 'completed:failure'
         self.tick()
         self.assertFalse(self.gh.dispatched or self.gh.posted)
+
+    def approved(self, number=7, status='Design Approved'):
+        self.gh.items[number - 7]['fieldValueByName']['name'] = status
+        self.gh.say(number, 'pfbot13', '<!-- fabric:design:v3 ' + 'c'*64 + ' -->\nСтатус: готово')
+
+    def test_one_task_between_design_and_merge(self):
+        self.gh.card(8, 'Todo')
+        self.gh.items[1]['content']['author'] = dict(login='owner')
+        for status in ('need review', 'Design Review', 'In Progress'):
+            self.move(status)
+            self.tick()
+        self.hook.assert_not_called()
+        self.approved(8)
+        self.move('need review')
+        self.tick()
+        self.assertEqual(self.gh.dispatched, [])
+        self.move('Done')
+        self.tick()
+        self.assertEqual(self.gh.dispatched, ['8'])
+
+    def test_stale_design_returns_for_new_approval(self):
+        self.approved()
+        fresh = Mock(return_value=False)
+        self.dp.Dispatcher(self.gh, self.repo, config(), design=self.hook, fresh=fresh).tick()
+        self.assertEqual((self.gh.dispatched, self.gh.status(7)), ([], 'Design'))
+        self.assertEqual(fresh.call_args.args[:2], (7, self.gh.next_comment - 1))
+
+    def test_in_progress_without_grant_never_becomes_approved(self):
+        old = dict(CONFIG)
+        del old['delivery']
+        self.approved(status='In Progress')
+        self.dp.Dispatcher(self.gh, self.repo, fc.parse(old), design=self.hook).tick()
+        self.assertEqual((self.gh.moves, self.gh.dispatched), ([], []))
 
     def test_closed_task_never_starts_design(self):
         self.item['content']['state'] = 'CLOSED'

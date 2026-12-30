@@ -67,7 +67,7 @@ def context(gh, repo, number, run, cfg, sha):
             raise GateError('изменились main, дизайн или постановка')
         criteria = state['criteria']
     else:
-        version, ctx, _ = design.collect(gh.rest, str(number), sha)
+        version, ctx, _ = design.collect(gh.rest, str(number), sha, until=ident)
         if DESIGN.match(issue.design)[1] != version:
             raise GateError('устаревший дизайн')
         criteria = ctx['критерии']
