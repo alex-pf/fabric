@@ -355,7 +355,7 @@ def collect(api, num, sha, *, load=False, until=None):
         labels = {v.casefold() for v in cfg.delivery['visual_labels']}
         context['визуальная'] = (any(label['name'].casefold() in labels
                                       for label in issue.get('labels', []))
-                                or bool(re.search(r'(?i)\b(ui|ux|экран\w*|интерфейс\w*|макет\w*|виджет\w*|кнопк\w*)\b',
+                                or bool(re.search(r'(?i)\b(ui|ux|экран\w*|интерфейс\w*|макет\w*|виджет\w*|кнопк\w*|заставк\w*|анимаци\w*)\b',
                                                   '\n'.join([issue['title'], issue['body'] or '', *discussion]))))
     profile = cfg.design if cfg else default_profile()
     if profile == default_profile():  # прежняя версия контекста OpenAI побайтово

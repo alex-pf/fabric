@@ -57,8 +57,8 @@ class Actions(unittest.TestCase):
         return list(self.comments)
 
     def graphql(self, query, variables):
-        return {'node': {'projectItems': {'nodes': [{'id':'item', 'project':{'id':CONFIG['board']},
-                          'fieldValueByName':{'name':'In Progress'}}]}}}
+        return {'node': {'items': {'totalCount': 1, 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [
+            {'id': 'item', 'content': {'id': 'I7', 'repository': {'name': 'g1'}}, 'fieldValueByName': {'name': 'In Progress'}}]}}}
 
     def rest(self, method, path, payload=None):
         if path.endswith('/alex-pf/g1'):

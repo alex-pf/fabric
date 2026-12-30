@@ -65,11 +65,11 @@ class FakeGitHub:
         return list(self.comments)
 
     def graphql(self, query, variables):
-        if query is board.ITEM_QUERY:
+        if query is board.ITEMS_QUERY:
             status = 'Need Review' if self.moves and not self.automation else 'In Progress'
             self.automation = max(0, self.automation - 1)
-            return {'node': {'projectItems': {'nodes': [
-                {'id': 'ITEM_1', 'project': {'id': BOARD}, 'fieldValueByName': {'name': status}}]}}}
+            return {'node': {'items': {'totalCount': 1, 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [
+                {'id': 'ITEM_1', 'content': {'id': 'I_1', 'repository': {'name': 'g1'}}, 'fieldValueByName': {'name': status}}]}}}
         if query is board.FIELD_QUERY:
             return {'node': {'field': {'id': 'F', 'options': [{'id': 'o1', 'name': 'In Progress'},
                                                               {'id': 'o2', 'name': 'Need Review'}]}}}
