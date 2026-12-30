@@ -52,14 +52,10 @@ class FakeGitHub:
     # --- API
     def graphql(self, query, variables):
         if query is board.ITEMS_QUERY:
-            self.project = variables['projectId']
             return {'node': {'items': {'totalCount': len(self.items), 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': self.items}}}
         if query is board.LINKED_PR_QUERY:
             state = 'OPEN' if self.pr_open else 'CLOSED'
             return {'node': {'timelineItems': {'nodes': [{'source': dict(self.linked, state=state)}]}}}
-        if query is board.ITEM_QUERY:
-            item = next(i for i in self.items if i['content']['id'] == variables['issueId'])
-            return {'node': {'projectItems': {'nodes': [dict(item, project=dict(id=self.project))]}}}
         if query is board.FIELD_QUERY:
             names = ['Todo', 'Design', 'Design Review', 'Design Approved', 'In Progress', 'need review',
                      'Approved', 'Done']
@@ -361,6 +357,16 @@ class Tick(unittest.TestCase):
                                              'FABRIC_BOT_TOKEN': ''}), \
                 mock.patch.object(dp.fabric_config, 'load', return_value=cfg()):
             self.assertEqual(dp.main(), 0)
+
+
+class BoardOfAnotherOwner(unittest.TestCase):
+    def test_status_is_read_from_the_board_not_from_the_issue(self):
+        # issue.projectItems не показывает доску организации для репозитория пользователя (g1#6, 2026-12-30).
+        gh = FakeGitHub()
+        gh.card(6, 'Design Approved')
+        self.assertEqual(board.issue_item(gh, 'PVT_org', 'I6'), ('ITEM6', 'Design Approved'))
+        with self.assertRaises(board.BoardError):
+            board.issue_item(gh, 'PVT_org', 'I_other')
 
 
 if __name__ == '__main__':

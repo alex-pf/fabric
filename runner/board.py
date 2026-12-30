@@ -2,18 +2,6 @@
 from __future__ import annotations
 import re
 
-ITEM_QUERY = """
-query($issueId: ID!) {
-  node(id: $issueId) {
-    ... on Issue {
-      projectItems(first: 20) {
-        nodes { id project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } }
-      }
-    }
-  }
-}
-"""
-
 FIELD_QUERY = """
 query($projectId: ID!) {
   node(id: $projectId) {
@@ -138,11 +126,14 @@ class BoardError(RuntimeError):
 
 
 def issue_item(gh, board: str, issue_node_id: str) -> tuple[str, str]:
-    """(item id, текущий статус) карточки issue на доске `board`."""
-    nodes = gh.graphql(ITEM_QUERY, {'issueId': issue_node_id})['node']['projectItems']['nodes']
-    for node in nodes:
-        if node['project']['id'] == board:
-            return node['id'], (node.get('fieldValueByName') or {}).get('name') or ''
+    """(item id, текущий статус) карточки issue на доске `board`.
+
+    Читаем доску, а не `issue.projectItems`: у issue GitHub не показывает карточки досок
+    другого владельца, например организации, когда репозиторий принадлежит пользователю.
+    """
+    for item in fetch_items(gh, board):
+        if item['content'].get('id') == issue_node_id:
+            return item['id'], status_of(item)
     raise BoardError('issue нет на доске продукта')
 
 
