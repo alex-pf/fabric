@@ -203,8 +203,16 @@ class Team(unittest.TestCase):
         result = self.step([plan, dict(write={'lib/new/moon.py':'m'}), dict(write={'tests/test_moon.py':'t'})], engine=masked)
         self.assertEqual(result['replace'], {'lib/new/moon.py':'m\n', 'tests/test_moon.py':'t\n'})
         self.context['state'] = {}
-        with self.assertRaisesRegex(design.GateError, 'не разрешён'):
-            self.step([plan]*3)
+        self.assertEqual(self.step([plan]*3)['state']['phase'], 'plan')
+        self.assertIn('не разрешён', self.calls[-1][2])
+
+    def test_plan_size_is_limited_as_a_whole(self):
+        def plan(size):
+            return dict(tasks=[task('code' if n else 'test', 'я'*size, f'lib/n{n}.py' if n else 'tests/test_n.py') for n in range(10)])
+        check = lambda size: self.team.plan_tasks(plan(size), {}, ['lib/**', 'tests/**'], 12, first=True)
+        self.assertEqual(len(check(3000)), 10)
+        with self.assertRaisesRegex(design.GateError, '30010'):
+            check(3001)
 
     def test_malformed_answers_are_retried_with_reason_and_counted(self):
         broken = 'вот файл:\nA'
@@ -231,7 +239,7 @@ class Team(unittest.TestCase):
         good = self.plan['tasks']
         for bad in ([], good*2, good[:2], [dict(good[0], role='test'), good[2]], [dict(good[0], files=['.github/x.yml']), good[2]],
                     [dict(good[0], files=['lib/../x.py']), good[2]], [dict(good[0], context=['lib/none.py']), good[2]],
-                    [dict(good[0], files=['lib/a.py', 'lib/b.py']), good[2]], [dict(good[0], goal='я'*3001), good[2]]):
+                    [dict(good[0], files=['lib/a.py', 'lib/b.py']), good[2]], [dict(good[0], goal='я'*6001), good[2]]):
             with self.subTest(bad=bad), self.assertRaises(design.GateError):
                 self.team.plan_tasks(dict(tasks=bad), self.context['files'], CONFIG['engine']['files'], 4, first=True)
 
@@ -240,8 +248,8 @@ class Team(unittest.TestCase):
         self.team.checked(state, True, 'passed')
         for verdict in [dict(covered=True, evidence={}), dict(covered='true', evidence={'AC1':'x'}),
                         dict(covered=True, evidence={'AC1':' '})]:
-            with self.assertRaises(design.GateError):
-                self.step([verdict]*3)
+            result = self.step([verdict]*3)
+            self.assertEqual((result['state']['phase'], result['question']), ('coverage', ''))
 
     def test_limit_asks_human_then_lead_replans(self):
         state = self.step(self.responses)['state']
@@ -335,14 +343,15 @@ class Timer(unittest.TestCase):
     def move(self, status):
         self.item['fieldValueByName']['name'] = status
 
-    def test_first_failed_run_observes_cooldown(self):
+    def test_first_failures_retry_at_once_then_observe_cooldown(self):
         from test_dispatch import ago
         self.move('In Progress')
         self.gh.say(7, 'pfbot13', '<!-- fabric:design:v3 ' + 'c'*64 + ' -->\nСтатус: готово')
         self.gh.say(7, 'pfbot13', f'<!-- fabric:dispatch 555 {ago(1)} -->\n<!-- fabric:grant 1001 -->')
         self.gh.runs[555] = 'completed:failure'
-        self.tick()
-        self.assertFalse(self.gh.dispatched or self.gh.posted)
+        for _ in range(4):
+            self.tick()
+        self.assertEqual(self.gh.dispatched, ['7', '7'])
 
     def approved(self, number=7, status='Design Approved'):
         self.gh.items[number - 7]['fieldValueByName']['name'] = status
