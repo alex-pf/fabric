@@ -8,14 +8,14 @@
 
 ```yaml
 version: 1
-board: PVT_kwHOAFFxns4BtBKi     # node-id доски продукта (Projects v2)
+board: PVT_kwDOFloUFM4BxeU2     # node-id доски продукта (Projects v2)
 engine:
   name: hermes                  # адаптер из engines/<name>/ в fabric
-  provider: kimi-coding         # необязательно; смысл задаёт адаптер
-  model: kimi-k2-thinking
+  provider: openrouter         # необязательно; смысл задаёт адаптер
+  model: demo-model
   reasoning: high               # необязательно
 stages: [design, develop]       # включённые этапы, opt-in
-setup:                          # bash на ubuntu-runner до старта агента; ставить в $FABRIC_TOOLS (кешируется)
+setup:                          # bash на отдельной VM перед checks
   - test -d "$FABRIC_TOOLS/flutter" || git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$FABRIC_TOOLS/flutter"
   - echo "$FABRIC_TOOLS/flutter/bin" >> "$GITHUB_PATH"
 checks:                         # ворота качества, по порядку; все должны пройти
@@ -24,8 +24,8 @@ checks:                         # ворота качества, по поряд
 humans: [alex-pf]               # чьи ответы принимаются на вопросы агента
 design:                         # необязательно: API этапа Design; без секции — OpenAI gpt-6.2-sol
   api: anthropic-messages       # openai | anthropic-messages | openai-compatible
-  base_url: https://api.kimi.com/coding
-  model: kimi-k2-thinking
+  base_url: https://api.example.com/coding
+  model: demo-model
   max_completion_tokens: 16384
 limits:                         # всё необязательно, ниже — значения по умолчанию
   timeout_minutes: 60
@@ -39,16 +39,17 @@ limits:                         # всё необязательно, ниже �
 |---|---|---|
 | `version` | да | Версия контракта, сейчас только `1`. |
 | `board` | да | Node-id доски продукта (`PVT_…`), которую опрашивает диспетчер. |
-| `engine.name` | да | Имя адаптера движка агента. Для локального движка нужен `engines/<name>/run.sh`; `hermes-api` — отдельная удалённая джоба. |
-| `engine.files` | для `hermes-api` | Точный allowlist существующих текстовых файлов на SHA запуска (контекст и область изменений). |
+| `engine.name` | да | Имя адаптера движка агента. Для локального движка нужен `engines/<name>/run.sh`; `models` и `hermes-api` — отдельная удалённая джоба. |
+| `engine.files` | для `models` и `hermes-api` | Что агенты читают и меняют. Для `hermes-api` — точный список существующих файлов. Для `models` допустимы маски `каталог/**`, под ними можно создавать новые файлы. |
+| `engine.lead`, `engine.reviewer` | нет | Только `models`: модель лида (план и приёмка) и независимого ревьюера. Без `lead` работает `model`, без `reviewer` — `lead`. |
 | `engine.model` | да | Модель в обозначениях движка. |
-| `engine.provider` | нет | Провайдер, если движок мультипровайдерный (например, `kimi-coding`, `openrouter` у `hermes`). |
+| `engine.provider` | нет | Провайдер, если движок мультипровайдерный (например, `openrouter` у `hermes`). |
 | `engine.reasoning` | нет | Уровень рассуждений, если движок его поддерживает. |
 | `stages` | да | Непустое подмножество `design`, `develop`, без повторов. |
-| `setup` | нет | Shell-команды подготовки тулчейна, выполняются одним bash-скриптом с `set -euo pipefail` в корне продукта. Ставить инструменты в `$FABRIC_TOOLS`: каталог кешируется между запусками по хешу команд, поэтому команды должны быть идемпотентны (`test -d … \|\| …`). |
+| `setup` | нет | Shell-команды подготовки тулчейна, выполняются одним bash-скриптом с `set -euo pipefail` в корне продукта. Ставьте инструменты в одноразовый `$FABRIC_TOOLS`. Добавляйте пути для проверок через `$GITHUB_PATH`. |
 | `checks` | да | Команды ворот качества. Этап агента прогоняет их после работы агента; красные — раунд исправлений, затем вопрос человеку вместо PR. Это фильтр до PR, а не замена CI продукта: обязательные проверки ruleset на PR остаются главными воротами. |
 | `humans` | да | GitHub-логины людей. Только их ответ снимает паузу `needs-human`. |
-| `design.api` | нет | Адаптер API этапа Design: `openai` (по умолчанию), `anthropic-messages` (Anthropic и совместимые, например Kimi Code), `openai-compatible` (chat/completions, например OpenRouter), `hermes-api` (Codex через выделенный Hermes API Server). Один запрос без инструментов на версию контекста, квитанция с моделью, ID ответа и токенами — для всех адаптеров. |
+| `design.api` | нет | Адаптер API этапа Design: `openai` (по умолчанию), `anthropic-messages` (Anthropic и совместимые), `openai-compatible` (chat/completions, например OpenRouter), `hermes-api` (Codex через выделенный Hermes API Server), `models` ([роли на моделях](models.md)). Один запрос без инструментов на версию контекста, квитанция с моделью, ID ответа и токенами — для всех адаптеров. |
 | `design.model` | с `design` | Модель Design. Квитанция с другой моделью отвергается. |
 | `design.base_url` | для `openai-compatible` | HTTPS-адрес API. Для `anthropic-messages` по умолчанию `https://api.anthropic.com`. |
 | `design.max_completion_tokens` | нет | Лимит ответа, 1–32768, по умолчанию 8192. У «думающих» моделей сюда входят и токены рассуждения. |
@@ -58,14 +59,43 @@ limits:                         # всё необязательно, ниже �
 | `limits.max_resume_attempts` | нет | Число возвращений до паркинга с вопросом человеку. |
 | `limits.quota_backoff_minutes` | нет | Пауза стартов после исчерпания квоты провайдера. |
 
-**Чего в файле нет намеренно:**
+## Расширение v1 для полного цикла
 
-- **Пина версии fabric.** Пин — полный SHA в `uses: alex-pf/fabric/...@<SHA>` обёрток `fabric-dispatch.yml` и `fabric-agent.yml`: одно место правды. Обёртки ставит и обновляет `install_product.py`.
-- **Секретов.** Ключи лежат в Environment `fabric-agent` продукта под нейтральными именами `LLM_API_KEY`, `LLM_BASE_URL`, `FABRIC_BOT_TOKEN`; адаптер сам переводит их в переменные своего CLI.
+[Пример G1](../runner/templates/g1/fabric.yaml) проходит тот же валидатор, что и рабочий контракт. Перед применением сверьте доску, список существующих файлов, выбранные модели и замените демонстрационные домены. Подключение требует обёрток с одним SHA Fabric. Отсутствие `delivery` сохраняет старый режим.
+
+| Поле | Ограничения и смысл |
+|---|---|
+| `trusted_authors` | Непустой список авторов исходных issue. По умолчанию совпадает с `humans`. Ответы принимаются только от `humans`. |
+| `delivery` | Необязательная секция. Требует `stages: [design, develop]`, `engine.name: models` или `hermes-api`, исходники и тесты в `engine.files`. |
+| `delivery.visual_labels` | Непустой список меток без учёта регистра. По умолчанию ui, ux, visual. Также учитываются слова про экран, интерфейс, макет, виджет и кнопку. |
+| `delivery.max_tasks` | От 1 до 8 подзадач у лида, по умолчанию 4. |
+| `delivery.preview_url` | Для внешнего стенда вне G1 задаётся вместе с `health_url`. |
+| `delivery.health_url` | HTTPS-адрес JSON с версией внешнего стенда. Для G1 оба поля опускаются. |
+| `delivery.prices` | Необязательный словарь по точному имени модели. Для модели нужны `input` и `output` в USD за миллион соответствующих токенов. Без подтверждённых тарифов оставьте `{}`. |
+
+В `engine.files` указывают от 1 до 24 путей или масок в `lib/`, `src/`, `docs/`, `test/` и `tests/`. Подходят обычные неисполняемые текстовые файлы с расширениями `dart`, `py`, `js`, `ts`, `tsx`, `md`, `txt`. Для полного цикла нужны и исходники, и тесты. Пути в `test/` и `tests/` доступны только задачам с ролью `test`. Каждый путь в плане принадлежит одной задаче. Все роли работают без инструментов. Патчи применяются к проверенному SHA через Git blobs. Удаление, переименование и изменение служебных путей (`.github/`, `.fabric.yaml`, `AGENTS.md`, `tool/`) невозможны: это проверяет код, а не конфигурация.
+
+### Контракт стенда
+
+В `alex-pf/g1` Fabric вызывает существующий `.github/workflows/preview.yml` через `workflow_dispatch` на `main`. Входы строковые — `action=publish`, `issue`, `pr` и `sha` (полный HEAD принятого PR). Открытый PR бота в main должен закрывать задачу через `Closes #<номер>`. G1 проверяет связь через `closingIssuesReferences`. Публикацией и очисткой распоряжается продукт.
+
+Ожидаемый `PREVIEW_ORIGIN` берётся из доверенной переменной Actions. Нужен отдельный публичный HTTPS-домен в нижнем регистре без порта, пути или завершающего слеша. Production на `alex-pf.github.io` исключён. Диспетчер проверяет следующие условия перед Need Review и повторно перед слиянием.
+
+- Успешно завершён именно запрошенный запуск G1 на проверенном SHA main. Совпадают репозиторий, источник HEAD, путь workflow, событие, ветка и ID запуска.
+- У текущей попытки есть единственный действующий артефакт `receipt-<run_id>-<run_attempt>`. SHA-256 архива совпадает с digest GitHub. В корне только `receipt.json`.
+- Поля квитанции строго соответствуют запросу. `version` равно целому 1, `issue` и `pr` — целые номера, `sha` — полный HEAD PR, `url` равен `PREVIEW_ORIGIN/pr/PR/SHA/`, `index_sha256` содержит 64 строчных шестнадцатеричных символа.
+- JSON по `${url}receipt.json` совпадает с артефактом, SHA-256 страницы по `url` совпадает с `index_sha256`. Проверка читает до 1 МиБ по HTTPS без токена и переадресаций. После чтения проверяется актуальность PR, ветки и HEAD.
+
+Вне G1 пара `preview_url` и `health_url` поддерживает прежнюю проверку страницы и JSON `{"ready": true, "sha": "<полный HEAD>"}`. Разрешены подстановки `{issue}` и `{sha}`. В G1 этот вариант не может заменить квитанцию.
+
+### Файлы и доступы
+
+- Полный SHA Fabric задаётся в `uses: alex-pf/fabric/...@<SHA>` обёрток `fabric-dispatch.yml` и `fabric-agent.yml`: одно место правды. Обёртки ставит и обновляет `install_product.py`.
+- Секреты хранятся в защищённых Environment по [схеме доступа](actions-runner.md). В YAML их нет.
 
 **Смена движка или модели** — правка `engine` через обычный PR продукта, без правки кода fabric.
 
-Для `hermes-api` действуют отдельные [условия подключения, границы патча и порядок проверок](hermes-api.md): без общего кеша и раундов исправления.
+Для `hermes-api` действуют отдельные [условия подключения, границы патча и порядок проверок](hermes-api.md).
 
 ## `AGENTS.md`
 
@@ -81,17 +111,11 @@ limits:                         # всё необязательно, ниже �
 
 Чего в `AGENTS.md` не должно быть: инструкций про GitHub, ветки, PR и доску. Этим владеет fabric, агенту токен не передаётся (ADR-0004).
 
-## Как этап агента использует контракт
+## Локальная проверка
 
-Обёртка продукта `fabric-agent.yml` вызывает [`agent.yml`](../.github/workflows/agent.yml) fabric на одну issue. Три джобы:
+```bash
+python3 runner/fabric_config.py runner/templates/g1/fabric.yaml
+python3 -m unittest discover -s runner/tests -v
+```
 
-1. **`config`** — проверяет `.fabric.yaml`, вычисляет таймаут и ключ кеша.
-2. **`agent`** — без токена бота.
-   - `setup` и `install.sh` движка;
-   - `prepare`: читает issue встроенным `GITHUB_TOKEN`, продолжает ветку `feature/<N>-…` с origin или создаёт её от `main`;
-   - `run`: движок и `checks` с раундами исправлений;
-   - `bundle`: незакоммиченная работа фиксируется WIP-коммитом, ветка и `.fabric-out/` упаковываются в артефакт.
-3. **`publish`** — чистая VM, токен `pfbot13`, код агента не исполняется. Принимает артефакт как данные:
-   - изменения в `.github/`, `.fabric.yaml` или `AGENTS.md` не публикуются — вместо них вопрос человеку;
-   - переписывание истории ветки на origin отклоняется;
-   - дальше push, создание или обновление PR, комментарий `needs-human` или `quota-until`, карточка в Need Review.
+Проверка примера разбирает конфигурацию без выполнения продуктовых команд. Стандартному набору тестов нужны PyYAML из `runner/requirements.txt`, Git и локальный loopback для старых HTTP-фикстур. Внешние API заменены дублями. Этапы, повторы и отчёт описаны в [руководстве Actions](actions-runner.md).

@@ -65,8 +65,8 @@ class FakeGitHub:
         return {e['path']: e['content'] for e in self.tree['tree']}
 
 
-CONFIG_ARGS = ['--board', 'PVT_kwHOAFFxns4BtBKi', '--engine', 'hermes', '--provider', 'kimi-coding',
-               '--model', 'kimi-k2-thinking']
+CONFIG_ARGS = ['--board', 'PVT_kwHOAFFxns4BtBKi', '--engine', 'hermes', '--provider', 'openrouter',
+               '--model', 'demo-model']
 
 
 def run(gh, *argv):
@@ -88,7 +88,7 @@ class Install(unittest.TestCase):
             text = files[f'.github/workflows/{wrapper}']
             self.assertEqual(text.count(SHA), 2)  # uses@SHA и fabric_ref: SHA
             self.assertNotIn('FABRIC_COMMIT_SHA', text)
-        self.assertIn('model: kimi-k2-thinking', files['.fabric.yaml'])
+        self.assertIn('model: demo-model', files['.fabric.yaml'])
         self.assertEqual(gh.refs, {f'refs/heads/fabric/install-{SHA[:8]}': 'commit-1'})
         pr, = gh.prs
         self.assertIn('FABRIC_BOT_TOKEN', pr['body'])
@@ -115,6 +115,12 @@ class Install(unittest.TestCase):
         text = gh.written()['.github/workflows/fabric-design.yml']
         self.assertIn(f'ref: {SHA}', text)
         self.assertIn('LLM_API_KEY', text)
+
+    def test_fresh_delivery_installs_design_at_same_pin(self):
+        gh = FakeGitHub()
+        path = ip.TEMPLATES.parent / 'g1/fabric.yaml'
+        self.assertEqual(run(gh, '--fabric-yaml', str(path))[0], 0)
+        self.assertIn(f'ref: {SHA}', gh.written()['.github/workflows/fabric-design.yml'])
 
     def test_check_mode(self):
         gh = FakeGitHub({'.fabric.yaml': 'x', 'AGENTS.md': 'x'})

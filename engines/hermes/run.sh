@@ -5,7 +5,7 @@ set -uo pipefail
 provider="${FABRIC_PROVIDER:-}"
 
 case "$provider" in
-  kimi-coding|kimi-coding-cn|openrouter|anthropic|openai) ;;
+  openrouter|anthropic|openai) ;;
   *) echo "hermes: провайдер '${provider:-<не задан>}' не поддержан адаптером (см. engines/hermes/README.md)" >&2; exit 2 ;;
 esac
 # Ход исполняет фоновый gateway Hermes: ключ из env процесса он не видит, нужен пул учётных данных.
@@ -20,7 +20,7 @@ unset LLM_API_KEY
 export HERMES_WRITE_SAFE_ROOT="$FABRIC_WORKDIR"
 args=(chat --query-file "$FABRIC_PROMPT_FILE" --oneshot --yolo --ignore-user-config
       --provider "$provider" -m "$FABRIC_MODEL" --in "$FABRIC_WORKDIR")
-# Адрес провайдера не секрет. Kimi Code: LLM_BASE_URL=https://api.kimi.com/coding.
+# Адрес провайдера не секрет.
 if [ -n "${LLM_BASE_URL:-}" ]; then args+=(--base-url "$LLM_BASE_URL"); fi
 # --run-budget/--verbose в v0.23.6 отклоняются в неинтерактивном режиме — жёсткий таймаут даёт timeout.
 if [ -n "${FABRIC_REASONING:-}" ]; then args+=(--reasoning "$FABRIC_REASONING"); fi

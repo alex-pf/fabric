@@ -19,7 +19,7 @@ SKILL = ROOT / 'skills/detailed-design/SKILL.md'
 HEADINGS = ('Цель и границы', 'Критерии приёмки', 'Технические решения', 'План тестов',
             'Риски, конфликты и вопросы')
 READY = 'Статус: готово'
-MAX_BYTES = 500_000  # Не обрезаем документы молча: неполный контекст закрывает ворота.
+MAX_BYTES = 900_000  # Не обрезаем документы молча: неполный контекст закрывает ворота.
 
 
 class GateError(Exception):
@@ -44,7 +44,16 @@ def reservation(version):
     return f'<!-- fabric:design-dispatch {version} -->'
 
 
+def check_history(comments, bot):
+    # GitHub сохраняет исходного автора, даже если его комментарий изменил модератор.
+    for comment in comments:
+        if (comment['user']['login'] == bot and comment['body'].lstrip().startswith('<!-- fabric:')
+                and comment.get('created_at') != comment.get('updated_at')):
+            raise GateError('служебный комментарий изменён, нужна сверка истории')
+
+
 def dispatch_record(comments, version):
+    check_history(comments, 'pfbot13')
     bodies = [c['body'] for c in comments if c['user']['login'] == 'pfbot13']
     reserved = bodies.count(reservation(version))
     grants = [int(m[1]) for body in bodies if (m := re.fullmatch(rf'<!-- fabric:design-run {version} ([1-9][0-9]*) -->', body))]
@@ -105,6 +114,25 @@ def archive(ident):
         return resp.read(MAX_BYTES + 1)
 
 
+def artifact_file(api, rid, name, filename):
+    """Единственный файл из неизменённого артефакта конкретного запуска G1."""
+    batch = api('GET', f'{BASE}/actions/runs/{rid}/artifacts?name={name}')
+    if batch['total_count'] != 1 or len(batch['artifacts']) != 1:
+        raise GateError('нет единственного артефакта запуска')
+    art, = batch['artifacts']
+    if (art['name'] != name or art['expired'] is not False or not 0 < art['size_in_bytes'] <= MAX_BYTES
+            or type(art['id']) is not int or art['id'] <= 0
+            or ('workflow_run' in art and art['workflow_run']['id'] != rid)):
+        raise GateError('неподходящий артефакт')
+    raw = archive(art['id'])
+    if len(raw) > MAX_BYTES or art['digest'] != 'sha256:' + hashlib.sha256(raw).hexdigest():
+        raise GateError('архив не совпадает с digest GitHub')
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        if z.namelist() != [filename] or z.infolist()[0].file_size > MAX_BYTES:
+            raise GateError('неожиданное содержимое архива')
+        return z.read(filename)
+
+
 def run_result(api, run, num, version, sha, profile=None):
     if not (run['repository']['full_name'] == run['head_repository']['full_name'] == REPO
             and run['head_branch'] == 'main' and run['head_sha'] == sha and run['path'] == WORKFLOW
@@ -116,24 +144,16 @@ def run_result(api, run, num, version, sha, profile=None):
     if run['conclusion'] != 'success' or attempt != 1 or not all(type(n) is int and n > 0 for n in (rid, attempt)):
         raise GateError('нет успешной первой попытки; повторное списание запрещено')
     name = f'design-{rid}-{attempt}'
-    batch = api('GET', f'{BASE}/actions/runs/{rid}/artifacts?name={name}')
-    if batch['total_count'] != 1 or len(batch['artifacts']) != 1:
-        raise GateError('нет единственного артефакта запуска')
-    art, = batch['artifacts']
-    if (art['name'] != name or art['expired'] is not False or not 0 < art['size_in_bytes'] <= MAX_BYTES
-            or type(art['id']) is not int):
-        raise GateError('неподходящий артефакт')
-    raw = archive(art['id'])
-    if len(raw) > MAX_BYTES or art['digest'] != 'sha256:' + hashlib.sha256(raw).hexdigest():
-        raise GateError('архив не совпадает с digest GitHub')
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        if z.namelist() != ['result.json'] or z.infolist()[0].file_size > MAX_BYTES:
-            raise GateError('неожиданное содержимое архива')
-        result = json.loads(z.read('result.json'))
+    result = json.loads(artifact_file(api, rid, name, 'result.json'))
     expected = dict(repo=REPO, issue=num, sha=sha, version=version, run_id=rid, attempt=attempt)
     if profile and profile != default_profile():
         expected['profile'] = profile
-    return receipt(result, expected, profile)
+    model, generation, usage, doc = receipt(result, expected, profile)
+    if isinstance(result.get('sample'), dict):
+        usage['sample'] = {k: result['sample'].get(k) for k in ('seconds', 'cpu_s', 'rss_kib', 'at')}
+    if 'cost_usd' in result['usage']:
+        usage['cost_usd'] = result['usage']['cost_usd']
+    return model, generation, usage, doc
 
 
 def publish(api, base, num, body):
@@ -145,10 +165,12 @@ def publish(api, base, num, body):
     return actual
 
 
-def question(api, base, num, text) -> NoReturn:
+def question(api, base, num, text, *, issue_only=False) -> NoReturn:
     body = (f'{handoff.MARK}\nDesign: {text}\n\nОтветьте в issue или в этом DM-треде. '
             'Для ответа в DM укажите отдельной строкой «Для дизайна: <публичное решение>». '
             'Только эта строка попадёт в issue; остальная переписка останется приватной.')
+    if issue_only:
+        body = f'{handoff.MARK}\nDesign: {text}\n\nОтветьте комментарием в этой issue.'
     publish(api, base, num, body)
     raise Waiting('требуется ответ владельца')
 
@@ -176,9 +198,16 @@ def acceptance(body):
     return {}
 
 
-def validate(text, criteria):
+def validate(text, criteria, *, visual=False):
     if not isinstance(text, str) or not text.endswith('\n' + READY) or len(text) > 60_000 or '<!--' in text:
         raise GateError('неполный или блокирующий дизайн')
+    if re.search(r'^\s*Вопрос:', text, re.M | re.I) or text.count(READY) != 1:
+        raise GateError('в дизайне остался вопрос')
+    if visual:
+        wireframes = re.findall(r'^## Макеты[ \t]*\n(?:[^#\n]*\n)*?^`{3}text\n([\s\S]+?)^`{3}[ \t]*$', text, re.M)
+        if not any(len([line for line in frame.splitlines() if line.strip()]) >= 3
+                   and re.search(r'[\w]', frame) and re.search(r'[│┌|+\[]', frame) for frame in wireframes):
+            raise GateError('визуальная задача требует макета в блоке text')
     # Делим только по обязательным заголовкам: `##` внутри раздела (например, черновик раздела README) — содержимое.
     known = '|'.join(re.escape(h) for h in HEADINGS)
     parts = re.split(rf'^## ({known})[ \t]*$', text.removesuffix(READY), flags=re.M)
@@ -212,36 +241,44 @@ def default_profile():
     return dict(api='openai', model=model_name(), base_url='', max_completion_tokens=MAX_COMPLETION)
 
 
-def design_profile(api, sha):
-    """Профиль Design продукта из `.fabric.yaml` на проверенном SHA (#56); без секции — OpenAI."""
+def product_config(api, sha):
+    """Контракт на проверенном SHA. У старых подключений без контракта остаётся профиль по умолчанию."""
     try:
         entry = api('GET', f'{BASE}/contents/.fabric.yaml?ref={sha}')
     except Exception as exc:  # HTTPError (watchdog, hosted) или GitHubError (диспетчер Actions)
         if 404 not in (getattr(exc, 'code', None), getattr(exc, 'status', None)):
             raise
-        return default_profile()
+        return None
     if entry.get('type') != 'file' or entry.get('encoding') != 'base64':
         raise GateError('неожиданный формат .fabric.yaml')
     import yaml
     import fabric_config
     raw = yaml.safe_load(base64.b64decode(entry['content']).decode())
-    if not isinstance(raw, dict) or 'design' not in raw:
-        return default_profile()
+    if isinstance(raw, dict) and set(raw) == {'stages'}:
+        return None
     try:
-        cfg = fabric_config.parse(raw)
+        return fabric_config.parse(raw)
     except fabric_config.ConfigError as exc:
         raise GateError(f'.fabric.yaml: {exc}') from None
+
+
+def design_profile(api, sha):
+    cfg = product_config(api, sha)
+    if cfg is None:
+        return default_profile()
     profile = dict(cfg.design)
     return default_profile() if profile == default_profile() else profile
 
 
-GENERATION_ID = {'hermes-api': r'run_[a-f0-9]{32}', 'openai': r'chatcmpl-[A-Za-z0-9_-]{1,200}', 'anthropic-messages': r'msg_[A-Za-z0-9_-]{1,200}',
+GENERATION_ID = {'models': r'call_[a-f0-9]{32}', 'hermes-api': r'run_[a-f0-9]{32}', 'openai': r'chatcmpl-[A-Za-z0-9_-]{1,200}', 'anthropic-messages': r'msg_[A-Za-z0-9_-]{1,200}',
                  'openai-compatible': r'[A-Za-z0-9_.:-]{1,200}'}
 
 
 def provider_label(profile):
     if profile['api'] == 'hermes-api':
         return 'Hermes API / Codex'
+    if profile['api'] == 'models':
+        return 'Claude Code'
     if profile['api'] == 'openai':
         return 'OpenAI API'
     host = urlsplit(profile['base_url'] or 'https://api.anthropic.com').hostname
@@ -251,15 +288,19 @@ def provider_label(profile):
 CLARIFICATION = '<!-- fabric:design-clarification '
 
 
-def verify_workflow(api, sha, *, hermes=False):
+def verify_workflow(api, sha, *, current=False):
     template = (ROOT / 'templates/g1/fabric-design.yml').read_bytes()
     entry = api('GET', f'{BASE}/contents/{WORKFLOW}?ref={sha}')
     if entry['type'] == 'file' and entry['encoding'] == 'base64':
         actual = base64.b64decode(entry['content'])
+        pin = os.environ.get('FABRIC_REF')
+        if pin and (not re.fullmatch('[a-f0-9]{40}', pin)
+                    or actual != template.replace(b'FABRIC_COMMIT_SHA', pin.encode())):
+            raise GateError('workflow Design не совпадает с версией диспетчера Fabric')
         pattern = re.escape(template).replace(b'FABRIC_COMMIT_SHA', b'[a-f0-9]{40}')
         # Побайтовый шаблон до #57; нормализуем только единственный закреплённый ref.
         normalized, count = re.subn(rb'(?m)^          ref: [a-f0-9]{40}$', b'          ref: FABRIC_COMMIT_SHA', actual)
-        if (not hermes and count == 1 and hashlib.sha256(normalized).hexdigest() ==
+        if (not current and count == 1 and hashlib.sha256(normalized).hexdigest() ==
                 '79ae1d26641a71c39d23cfd18f6d8cdf2842d356e971d53b90ad0b59cb0b77ee'):
             return
         if re.fullmatch(pattern, actual):
@@ -277,13 +318,27 @@ def main_sha(api):
     return sha
 
 
-def collect(api, num, sha, *, load=False):
+def collect(api, num, sha, *, load=False, until=None):
+    """`until` — ID опубликованного дизайна: ответы после него не меняют версию, по которой он одобрен."""
     repo, base, key = REPO, BASE, f'{REPO}#{num}'
     issue = api('GET', f'{base}/issues/{num}')
     if issue['state'] != 'open' or 'pull_request' in issue:
         raise GateError('ожидалась открытая issue')
-    criteria = acceptance(issue['body'] or '')
+    cfg = product_config(api, sha)
+    if cfg and (issue.get('user') or {}).get('login') not in cfg.trusted_authors:
+        raise GateError('автор issue не входит в trusted_authors')
+    humans = cfg.humans if cfg else (repo.split('/')[0],)
     comments = handoff.history(api, key)
+    if until is not None:
+        comments = [c for c in comments if c['id'] < until]
+    discussion = [c['body'] for c in comments if c['body'].strip() and
+                  (c['user']['login'] in humans or c['user']['login'] == 'pfbot13'
+                   and c['body'].startswith((CLARIFICATION, handoff.MARK + '\nDesign: ')))]
+    criteria = acceptance(issue['body'] or '')
+    if not criteria:
+        for c in reversed(comments):
+            if c['user']['login'] in humans and (criteria := acceptance(c['body'])):
+                break
     tree = api('GET', f'{base}/git/trees/{sha}?recursive=1')
     if tree['truncated'] is not False:
         raise GateError('неполное дерево продукта')
@@ -294,10 +349,15 @@ def collect(api, num, sha, *, load=False):
         raise GateError('источники превышают лимит; уточните выбор документов')
     skill = SKILL.read_text()
     context = {'задача': key, 'заголовок': issue['title'], 'постановка': issue['body'], 'критерии': criteria,
-               'обсуждение': [c['body'] for c in comments if c['user']['login'] == repo.split('/')[0]
-                             or c['user']['login'] == 'pfbot13' and c['body'].startswith((CLARIFICATION, handoff.MARK + '\nDesign: '))],
+               'обсуждение': discussion,
                'источники': {p: f['sha'] for p, f in files.items()}}
-    profile = design_profile(api, sha)
+    if cfg and cfg.delivery:
+        labels = {v.casefold() for v in cfg.delivery['visual_labels']}
+        context['визуальная'] = (any(label['name'].casefold() in labels
+                                      for label in issue.get('labels', []))
+                                or bool(re.search(r'(?i)\b(ui|ux|экран\w*|интерфейс\w*|макет\w*|виджет\w*|кнопк\w*)\b',
+                                                  '\n'.join([issue['title'], issue['body'] or '', *discussion]))))
+    profile = cfg.design if cfg else default_profile()
     if profile == default_profile():  # прежняя версия контекста OpenAI побайтово
         version = digest(['hosted-openai-design-v3', model_name(), sha, skill, context])
     else:
@@ -315,21 +375,21 @@ def collect(api, num, sha, *, load=False):
     return version, context, comments
 
 
-def ensure(api, item, wait=None, *, sha=None):
+def ensure(api, item, wait=None, *, sha=None, issue_only=False):
     key = handoff.issue_key(item)
     repo, num = key.split('#')
     if repo != REPO or item['content']['repository'].get('visibility') != 'PUBLIC' or not re.fullmatch('[1-9][0-9]*', num):
         raise GateError('Design доступен только для публичных задач G1')
     base, sha = BASE, sha or main_sha(api)
     profile = design_profile(api, sha)
-    verify_workflow(api, sha, hermes=profile['api'] == 'hermes-api')
+    verify_workflow(api, sha, current=profile['api'] in ('hermes-api', 'models'))
     version, ctx, comments = collect(api, num, sha)
     criteria = ctx['критерии']
     if not criteria:
-        question(api, base, num, 'Добавьте в тело issue список под заголовком «Критерии приёмки» и подтвердите готовность.')
+        question(api, base, num, 'Напишите в issue список под заголовком «Критерии приёмки».', issue_only=issue_only)
     wait = wait or {}
     answer = wait.get('answer') or {}
-    if wait.get('problem', '').startswith('Design: ') and answer.get('source') == 'Mattermost':
+    if not issue_only and wait.get('problem', '').startswith('Design: ') and answer.get('source') == 'Mattermost':
         mark = f"{CLARIFICATION}{wait['id']} -->\n"
         if not any(c['user']['login'] == 'pfbot13' and c['body'].startswith(mark) for c in comments):
             public = re.search(r'^Для дизайна:[ \t]*(\S[^\n]*)$', answer['text'], flags=re.M)
@@ -338,11 +398,18 @@ def ensure(api, item, wait=None, *, sha=None):
             comments.append(publish(api, base, num, mark + public[1].strip()))
             version, ctx, comments = collect(api, num, sha)
     model, generation, usage, doc = remote_result(api, num, version, sha, comments, profile)
+    if issue_only:
+        import metrics
+        cfg = product_config(api, sha)
+        if cfg and cfg.delivery and not any(e['id'] == generation for e in metrics.read(comments, 'pfbot13', int(num))):
+            event = metrics.event(generation, 'design', model=model, usage=usage, prices=cfg.delivery['prices'],
+                                  **usage.get('sample', {}))
+            publish(api, base, num, metrics.marker([event]))
     if main_sha(api) != sha or collect(api, num, sha)[0] != version:
         raise GateError('контекст изменился; нужен новый Design')
-    if match := re.search(r'(?:^|\n)Вопрос: ([^\n]{1,2000})$', doc):
-        question(api, base, num, match[1])
-    validate(doc, criteria)
+    if match := re.search(r'^Вопрос: ([^\n]{1,2000})$', doc, re.M):
+        question(api, base, num, match[1], issue_only=issue_only)
+    validate(doc, criteria, visual=ctx.get('визуальная', False))
     body = (f'<!-- fabric:design:v3 {version} -->\n**Design** · {provider_label(profile)} `{model}` · `{generation}` · '
             f"токены (вход/выход/всего): {usage['prompt_tokens']}/{usage['completion_tokens']}/{usage['total_tokens']}\n\n{doc}")
     for c in reversed(comments):

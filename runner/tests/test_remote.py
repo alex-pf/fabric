@@ -7,6 +7,31 @@ import design
 
 
 class Remote(unittest.TestCase):
+    def test_design_must_use_dispatcher_pin_in_actions(self):
+        import base64
+        template = (design.ROOT/'templates/g1/fabric-design.yml').read_bytes()
+        data = template.replace(b'FABRIC_COMMIT_SHA', b'a'*40)
+        api = Mock(return_value=dict(type='file', encoding='base64', content=base64.b64encode(data).decode()))
+        with patch.dict('os.environ', FABRIC_REF='b'*40), self.assertRaises(design.GateError):
+            design.verify_workflow(api, 'c'*40, current=True)
+        with patch.dict('os.environ', FABRIC_REF='a'*40):
+            design.verify_workflow(api, 'c'*40, current=True)
+        workflow = (design.ROOT.parent/'.github/workflows/dispatch.yml').read_text().split('- name: Tick')[-1]
+        self.assertIn('FABRIC_REF: ${{ inputs.fabric_ref }}', workflow)
+
+    def test_github_client_does_not_forward_authorization_on_redirect(self):
+        import urllib.request
+        from io import BytesIO
+        from github_api import GitHub
+        def capture(req, timeout):
+            self.assertEqual(req.get_header('Authorization'), 'Bearer fixture')
+            redirected = urllib.request.HTTPRedirectHandler().redirect_request(
+                req, None, 302, 'Found', {}, 'https://other.invalid/')
+            self.assertIsNone(redirected.get_header('Authorization'))
+            return BytesIO(b'{}')
+        with patch.object(urllib.request, 'urlopen', side_effect=capture):
+            GitHub('fixture').rest('GET', '/repos/a/b')
+
     def test_only_issue_and_version_dispatched_at_main(self):
         api = Mock(return_value={'workflow_run_id':11})
         with patch.object(design, 'publish') as publish, self.assertRaises(design.Pending):

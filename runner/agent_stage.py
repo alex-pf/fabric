@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Этап агента в Actions продукта (ADR-0004): prepare → run → bundle | publish.
 
-Джоба `agent` (без токена бота): `prepare` собирает контекст issue и ветку, `run` гоняет
-движок и ворота `checks` с раундами исправлений, `bundle` упаковывает результат в артефакт.
+Джоба agent без токена бота собирает контекст issue и ветку, запрашивает предложение
+и упаковывает результат. Отдельная cli-check запускает setup и checks без секретов.
+Команда run с локальными раундами остаётся доступна для разработки адаптеров.
 Джоба `publish` (чистая VM, токен бота): `publish` принимает артефакт как данные и сама
 ведёт GitHub: push ветки, PR, комментарии, карточку. Код агента в ней не исполняется.
 
@@ -26,6 +27,7 @@ import re
 import subprocess
 import sys
 import time
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import board  # noqa: E402
@@ -115,26 +117,46 @@ class IssueContext:
     answer: str
 
 
-def issue_context(gh, repo: str, number: int, cfg) -> IssueContext:
+def issue_context(gh, repo: str, number: int, cfg, *, comments=None) -> IssueContext:
     issue = gh.rest('GET', f'/repos/{repo}/issues/{number}')
     if issue.get('state') != 'open' or 'pull_request' in issue:
         raise StageError('ожидалась открытая issue')
-    comments = sorted(gh.paged(f'/repos/{repo}/issues/{number}/comments'), key=lambda c: c['id'])
+    if (issue.get('user') or {}).get('login') not in cfg.trusted_authors:
+        raise StageError('автор issue не входит в trusted_authors')
+    if comments is None:
+        comments = gh.paged(f'/repos/{repo}/issues/{number}/comments')
+    comments = sorted(comments, key=lambda c: c['id'])
     bot, humans = bot_login(), set(cfg.humans)
     design = next((c for c in reversed(comments)
                    if c['user']['login'] == bot and c['body'].startswith(DESIGN_PREFIX)), None)
     if 'design' in cfg.stages and design is None:
         raise StageError('этап design включён, но опубликованного дизайна в issue нет')
+    gated_run = 'design' in cfg.stages and not cfg.delivery and os.environ.get('GITHUB_ACTIONS') == 'true'
+    if gated_run:
+        import delivery
+        try:
+            ident, _ = delivery.authorized(comments, bot, int(env('GITHUB_RUN_ID')))
+        except delivery.GateError as exc:
+            raise StageError(str(exc)) from None
+        if (env('GITHUB_RUN_ATTEMPT') != '1' or ident != design['id']
+                or not design['body'].rstrip().endswith('\nСтатус: готово')):
+            raise StageError('нет одобренного дизайна для первого запуска')
     discussion, question, answer = [], '', []
     for c in comments:
         login, text = c['user']['login'], c['body'].strip()
         if login == bot and text.startswith(MARK_HUMAN):
             question, answer = text[len(MARK_HUMAN):].strip(), []
+            if question.startswith('<!-- fabric:delivery:v1 '):
+                question = question.partition('\n')[2]
             discussion.append(f'[{bot}, вопрос человеку] {question}')
+        elif login == bot and text.startswith('<!-- fabric:checks-failed -->'):
+            discussion.append(text.partition('\n')[2])
         elif login in humans and text:
             discussion.append(f'[{login}] {text}')
             if question:
                 answer.append(text)
+    if gated_run and question and not answer:
+        raise StageError('нужен ответ человека')
     return IssueContext(number=number, title=issue['title'], body=issue.get('body') or '',
                         node_id=issue['node_id'], design_url=design['html_url'] if design else '',
                         design=design['body'] if design else '', discussion=discussion,
@@ -203,11 +225,33 @@ def cmd_prepare(gh=None) -> int:
 
 # ---------------------------------------------------------------- run
 
-def run_checks(product: Path, checks) -> tuple[bool, list, str]:
+def product_env(home):
+    return {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(home), 'CI': 'true',
+            'LANG': 'C.UTF-8', 'FABRIC_TOOLS': str(home / 'fabric-tools')}
+
+
+def product_checks(product, cfg):
+    """Только на VM без Environment. Файл путей локален и не влияет на следующие шаги Actions."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        env = product_env(home)
+        Path(env['FABRIC_TOOLS']).mkdir()
+        paths = home / 'paths'
+        paths.touch()
+        if cfg.setup:
+            script = '\n'.join(('set -euo pipefail', *cfg.setup))
+            ok, failed, log = run_checks(product, [script], environ=dict(env, GITHUB_PATH=str(paths)))
+            if not ok:
+                return False, ['setup'], log
+            env['PATH'] = os.pathsep.join([*reversed(paths.read_text().splitlines()), env['PATH']])
+        return run_checks(product, cfg.checks, environ=env)
+
+
+def run_checks(product: Path, checks, *, environ=None) -> tuple[bool, list, str]:
     failed, logs = [], []
     for command in checks:
         proc = subprocess.run(['bash', '-c', command], cwd=product, capture_output=True, text=True,
-                              env={k: v for k, v in os.environ.items() if k not in engine.SECRET_ENV})
+                              env=environ or product_env(Path(product)), errors='replace')
         status = 'ok' if proc.returncode == 0 else f'exit {proc.returncode}'
         print(f'check `{command}`: {status}')
         if proc.returncode != 0:
@@ -225,7 +269,7 @@ def read_result(product: Path) -> dict:
     return data if isinstance(data, dict) else {'status': 'invalid'}
 
 
-def cmd_run(stream=sys.stdout) -> int:
+def cmd_run(stream=sys.stdout, *, propose_only=False) -> int:
     product, state = Path(env('PRODUCT_DIR')), Path(env('FABRIC_STATE'))
     cfg = fabric_config.load(product / '.fabric.yaml')
     saved = json.loads((state / 'context.json').read_text())
@@ -238,7 +282,7 @@ def cmd_run(stream=sys.stdout) -> int:
         outcome = {'engine': result.status, 'exit_code': result.exit_code, 'rounds': rounds,
                    'engine_name': cfg.engine.name, 'model': cfg.engine.model}
         print(f'\nengine {cfg.engine.name}/{cfg.engine.model}: {result.status} (exit {result.exit_code}), раунд {rounds}')
-        if result.status != engine.DONE or read_result(product).get('status') != 'done':
+        if propose_only or result.status != engine.DONE or read_result(product).get('status') != 'done':
             break
         ok, failed, log = run_checks(product, cfg.checks)
         outcome.update(checks_ok=ok, checks_failed=failed, checks_log=log)
@@ -253,6 +297,9 @@ def cmd_run(stream=sys.stdout) -> int:
 
 def cmd_bundle() -> int:
     product, state, out = Path(env('PRODUCT_DIR')), Path(env('FABRIC_STATE')), Path(env('FABRIC_OUT'))
+    outputs = product / OUT_DIR
+    if outputs.is_symlink() or any((outputs / name).is_symlink() for name in ('result.json', 'pr.md')):
+        raise StageError('символические ссылки в результатах агента запрещены')
     saved = json.loads((state / 'context.json').read_text())
     try:
         outcome = json.loads((state / 'outcome.json').read_text())
@@ -298,7 +345,7 @@ def needs_human(gh, repo: str, number: int, text: str) -> None:
 
 def changed_files(product: Path, ref: str) -> list:
     base = git(product, 'merge-base', 'origin/main', ref)
-    return [f for f in git(product, 'diff', '--name-only', base, ref).splitlines() if f]
+    return [f for f in git(product, 'diff', '--no-renames', '--name-only', '-z', base, ref).split('\0') if f]
 
 
 def find_pr(gh, repo: str, branch: str):
@@ -307,12 +354,38 @@ def find_pr(gh, repo: str, branch: str):
     return prs[0] if prs else None
 
 
+def cmd_cli_check():
+    product, out = Path(env('PRODUCT_DIR')), Path(env('FABRIC_OUT'))
+    cfg = fabric_config.load(product / '.fabric.yaml')
+    meta = load_json(out / 'meta.json')
+    if not meta or (meta.get('outcome') or {}).get('engine') != engine.DONE:
+        return 1
+    if load_json(out / 'result.json').get('status') != 'done':
+        return 0
+    if (out / 'branch.bundle').is_file():
+        git(product, 'fetch', '--quiet', str(out / 'branch.bundle'), 'HEAD')
+        head = git(product, 'rev-parse', 'FETCH_HEAD')
+    else:
+        if not branch_ok(meta['branch'], int(env('ISSUE'))):
+            raise StageError('неверная ветка проверки')
+        head = git(product, 'rev-parse', 'origin/' + meta['branch'])
+    if head != meta['head']:
+        raise StageError('неверный SHA проверки')
+    git(product, 'checkout', '--detach', '--force', head)
+    ok, _, log = product_checks(product, cfg)
+    if not ok:
+        print(log[-3000:])
+    return 0 if ok else 1
+
+
 def cmd_publish(gh=None) -> int:
     product, out = Path(env('PRODUCT_DIR')), Path(env('FABRIC_OUT'))
     repo, number = env('PRODUCT_REPO'), int(env('ISSUE'))
     token = env('FABRIC_BOT_TOKEN')
     gh = gh or GitHub(token)
     cfg = fabric_config.load(product / '.fabric.yaml')  # из main: чистый клон, не рабочая копия агента
+    if cfg.delivery:
+        raise StageError('delivery требует проверки стенда диспетчером')
     meta = load_json(out / 'meta.json')
     if not meta:
         print('артефакта агента нет: джоба агента оборвалась (таймаут/отмена). Карточку вернёт диспетчер.')
@@ -321,12 +394,22 @@ def cmd_publish(gh=None) -> int:
     if not branch_ok(branch, number):
         raise StageError('недопустимое имя ветки в артефакте')
     status = outcome.get('engine')
+    if 'CHECK_RESULT' in os.environ:
+        outcome['checks_ok'] = env('CHECK_RESULT') == 'success'
+
+    ctx = None
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        ctx = issue_context(gh, repo, number, cfg)
+        if board.issue_item(gh, cfg.board, ctx.node_id)[1] != 'In Progress':
+            raise StageError('карточка покинула разработку')
 
     pushed = False
     bundle = out / 'branch.bundle'
     if bundle.is_file():
         git(product, 'fetch', '--quiet', 'origin', 'main', token=token)
         git(product, 'fetch', '--quiet', str(bundle), 'HEAD:refs/fabric/candidate')
+        if git(product, 'rev-parse', 'refs/fabric/candidate') != meta.get('head'):
+            raise StageError('артефакт не совпадает с проверенным HEAD')
         files = changed_files(product, 'refs/fabric/candidate')
         touched = [f for f in files if f.startswith(PROTECTED[0]) or f in PROTECTED[1:]]
         if touched:
@@ -361,6 +444,10 @@ def cmd_publish(gh=None) -> int:
         needs_human(gh, repo, number, 'Агент завершил работу без корректного `.fabric-out/result.json`.')
         return 0
     if not outcome.get('checks_ok'):
+        if 'CHECK_RESULT' in os.environ:
+            comment(gh, repo, number, '<!-- fabric:checks-failed -->\nПроверки не прошли. '
+                    'Исправьте ошибки в той же ветке. См. журнал cli-check.')
+            return 1
         failed = ', '.join(f'`{c}`' for c in outcome.get('checks_failed', [])) or 'проверки'
         needs_human(gh, repo, number, f'Проверки не прошли после {outcome.get("rounds", 0)} раундов исправлений: {failed}.\n\n'
                     f'```text\n{str(outcome.get("checks_log", ""))[-4000:]}\n```')
@@ -374,7 +461,7 @@ def cmd_publish(gh=None) -> int:
     if not TITLE.fullmatch(title):
         title = f'feat: {issue["title"]}'[:80]
     title = f'{title} (#{number})'
-    ctx = issue_context(gh, repo, number, cfg)
+    ctx = ctx or issue_context(gh, repo, number, cfg)
     pr_md = (out / 'pr.md').read_text(encoding='utf-8', errors='replace') if (out / 'pr.md').is_file() else ''
     body = (neutralize(pr_md or '## Что сделано\n\nОписание агентом не заполнено.')
             + f'\n\n---\ncloses #{number}'
@@ -398,7 +485,8 @@ def cmd_publish(gh=None) -> int:
 
 
 def main(argv: list[str]) -> int:
-    commands = {'prepare': cmd_prepare, 'run': cmd_run, 'bundle': cmd_bundle, 'publish': cmd_publish}
+    commands = {'propose': lambda: cmd_run(propose_only=True), 'cli-check': cmd_cli_check,
+                'prepare': cmd_prepare, 'run': cmd_run, 'bundle': cmd_bundle, 'publish': cmd_publish}
     if len(argv) != 1 or argv[0] not in commands:
         print(f'usage: agent_stage.py {{{"|".join(commands)}}}', file=sys.stderr)
         return 2

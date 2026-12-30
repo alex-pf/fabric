@@ -1,5 +1,6 @@
 """Карточки доски Projects v2: общий код диспетчера и этапов (ADR-0004)."""
 from __future__ import annotations
+import re
 
 ITEM_QUERY = """
 query($issueId: ID!) {
@@ -33,12 +34,14 @@ query($projectId: ID!, $after: String) {
   node(id: $projectId) {
     ... on ProjectV2 {
       items(first: 50, after: $after) {
+        totalCount
         pageInfo { hasNextPage endCursor }
         nodes {
-          id
+          id type
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
           content {
-            ... on Issue { id number title url repository { name visibility owner { login } } }
+            __typename
+            ... on Issue { id number title url state stateReason closedAt author { login } repository { name visibility owner { login } } }
           }
         }
       }
@@ -55,7 +58,11 @@ query($issueId: ID!) {
       timelineItems(first: 20, itemTypes: [CROSS_REFERENCED_EVENT]) {
         nodes {
           ... on CrossReferencedEvent {
-            source { ... on PullRequest { number state url } }
+            source { ... on PullRequest {
+              number state url baseRefName headRefName headRefOid author { login }
+              repository { nameWithOwner } headRepository { nameWithOwner }
+              closingIssuesReferences(first: 2) { nodes { number repository { nameWithOwner } } }
+            } }
           }
         }
       }
@@ -69,27 +76,57 @@ def status_of(item: dict) -> str:
     return (item.get("fieldValueByName") or {}).get("name") or ""
 
 
-def fetch_items(gh, board: str) -> list:
+def fetch_snapshot(gh, board: str) -> tuple[list, bool]:
     """Все карточки-issue доски. Доска недоступна — исключение: тик должен падать громко."""
-    after, items = None, []
+    after, items, cursors = None, [], set()
+    complete, ids, expected = True, set(), None
     while True:
         node = gh.graphql(ITEMS_QUERY, {"projectId": board, "after": after}).get("node")
         if node is None:
             raise BoardError(f"доска {board} недоступна: проверь доступ бота")
         page = node["items"]
-        items.extend(it for it in page["nodes"] if (it.get("content") or {}).get("repository"))
-        if not page["pageInfo"]["hasNextPage"]:
-            return items
-        after = page["pageInfo"]["endCursor"]
+        if after is None:
+            expected = page.get('totalCount')
+        if type(expected) is not int or page.get('totalCount') != expected:
+            complete = False
+        for item in page['nodes']:
+            if not item or item.get('type') == 'REDACTED' or not item.get('content'):
+                complete = False
+                continue
+            ids.add(item['id'])
+            if item['content'].get('repository'):
+                items.append(item)
+            elif item.get('type') not in ('DRAFT_ISSUE', 'PULL_REQUEST'):
+                complete = False
+        if page['pageInfo']['hasNextPage'] is False:
+            return items, complete and len(ids) == expected
+        after = page['pageInfo']['endCursor']
+        if not after or after in cursors or page['pageInfo']['hasNextPage'] is not True:
+            raise BoardError('неполная пагинация доски')
+        cursors.add(after)
 
 
-def linked_open_pr(gh, issue_node_id: str):
+def fetch_items(gh, board: str) -> list:
+    return fetch_snapshot(gh, board)[0]
+
+
+def closes_only(pr, repo, number):
+    links = pr['closingIssuesReferences']['nodes']
+    return (len(links) == 1 and links[0]['number'] == number
+            and links[0]['repository']['nameWithOwner'] == repo)
+
+
+def linked_open_pr(gh, issue_node_id: str, repo: str, number: int, bot: str):
     nodes = (gh.graphql(LINKED_PR_QUERY, {"issueId": issue_node_id}).get("node") or {}).get("timelineItems", {}).get("nodes", [])
+    matches = {}
     for ev in nodes:
         pr = (ev or {}).get("source") or {}
-        if pr and pr.get("state") == "OPEN":
-            return pr
-    return None
+        if (pr.get("state") == "OPEN" and (pr.get('author') or {}).get('login') == bot
+                and pr['repository']['nameWithOwner'] == (pr['headRepository'] or {}).get('nameWithOwner') == repo
+                and pr['baseRefName'] == 'main' and re.fullmatch(rf'feature/{number}-[a-z0-9][a-z0-9-]{{0,59}}', pr['headRefName'])
+                and re.fullmatch('[a-f0-9]{40}', pr['headRefOid']) and closes_only(pr, repo, number)):
+            matches[pr['number']] = pr
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 # Колонка ревью называется по-разному на досках продуктов и фабрики.

@@ -1,8 +1,15 @@
 # Установлено fabric (install_product.py). Не правьте вручную: обновление — PR от фабрики.
 name: Fabric dispatch
+# Тик запускают: перенос карточки (вебхук организации → workflow_dispatch), ответ человека в issue и
+# завершение каждого этапа. Расписание — страховка на случай потерянного события.
 on:
   schedule:
     - cron: '*/5 * * * *'
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [Fabric Design, Fabric agent, G1 preview]
+    types: [completed]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -11,9 +18,14 @@ on:
         default: false
 permissions:
   contents: read
+  issues: read
 jobs:
   dispatch:
-    if: github.ref == 'refs/heads/main'
+    # Комментарии бота, посторонних и обсуждения PR тик не запускают.
+    if: >-
+      github.ref == 'refs/heads/main' && (github.event_name != 'issue_comment' ||
+      (!github.event.issue.pull_request && github.event.comment.user.login != 'pfbot13' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)))
     uses: alex-pf/fabric/.github/workflows/dispatch.yml@FABRIC_COMMIT_SHA
     with:
       fabric_ref: FABRIC_COMMIT_SHA

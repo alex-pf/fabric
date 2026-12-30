@@ -24,10 +24,10 @@ class GitHub:
     def _request(self, method: str, url: str, payload=None):
         req = urllib.request.Request(url, method=method,
                                      data=None if payload is None else json.dumps(payload).encode(),
-                                     headers={'Authorization': f'Bearer {self._token}',
-                                              'Accept': 'application/vnd.github+json',
+                                     headers={'Accept': 'application/vnd.github+json',
                                               'X-GitHub-Api-Version': '2022-11-28',
                                               'Content-Type': 'application/json'})
+        req.add_unredirected_header('Authorization', f'Bearer {self._token}')
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 body = resp.read()
@@ -46,12 +46,19 @@ class GitHub:
 
     def paged(self, path: str) -> list:
         sep = '&' if '?' in path else '?'
-        result, page = [], 1
+        result, page, seen = [], 1, set()
         while True:
             batch = self.rest('GET', f'{path}{sep}per_page=100&page={page}')
+            if not isinstance(batch, list) or len(batch) > 100:
+                raise GitHubError(200, 'неверный формат страницы GitHub')
             result.extend(batch)
             if len(batch) < 100:
                 return result
+            # Не выдавать повтор предыдущей страницы за полную историю.
+            signature = tuple((item.get('id'), item.get('number')) for item in batch)
+            if signature in seen:
+                raise GitHubError(200, 'повтор страницы GitHub')
+            seen.add(signature)
             page += 1
 
     def graphql(self, query: str, variables: dict) -> dict:

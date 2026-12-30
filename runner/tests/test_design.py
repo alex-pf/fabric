@@ -99,7 +99,7 @@ class Paid(unittest.TestCase):
             self.generate()
 
 
-KIMI = {'api': 'anthropic-messages', 'model': 'kimi-k2-thinking', 'base_url': 'https://api.kimi.com/coding',
+COMPAT = {'api': 'anthropic-messages', 'model': 'demo-model', 'base_url': 'https://api.example.com/coding',
         'max_completion_tokens': 16384}
 
 
@@ -116,19 +116,19 @@ class Adapters(unittest.TestCase):
 
     @staticmethod
     def message(**over):
-        reply = dict(type='message', id='msg_abc123', model='kimi-k2-thinking', stop_reason='end_turn',
+        reply = dict(type='message', id='msg_abc123', model='demo-model', stop_reason='end_turn',
                      content=[dict(type='thinking', thinking='...'), dict(type='text', text='Document')],
                      usage=dict(input_tokens=10, cache_read_input_tokens=5, output_tokens=7))
         reply.update(over)
         return BytesIO(json.dumps(reply).encode())
 
     def test_anthropic_messages_single_request_and_receipt(self):
-        result = self.run_infer(KIMI, [self.message()])
+        result = self.run_infer(COMPAT, [self.message()])
         req, = [c.args[0] for c in self.open.call_args_list]
-        self.assertEqual(req.full_url, 'https://api.kimi.com/coding/v1/messages')
+        self.assertEqual(req.full_url, 'https://api.example.com/coding/v1/messages')
         self.assertEqual(req.get_header('X-api-key'), 'fixture')
         payload = json.loads(req.data)
-        self.assertEqual((payload['model'], payload['max_tokens']), ('kimi-k2-thinking', 16384))
+        self.assertEqual((payload['model'], payload['max_tokens']), ('demo-model', 16384))
         self.assertNotIn('tools', payload)
         self.assertEqual(result['usage'], dict(prompt_tokens=15, completion_tokens=7, total_tokens=22))
         self.assertEqual((result['provider'], result['generation'], result['doc']),
@@ -139,18 +139,18 @@ class Adapters(unittest.TestCase):
         from urllib.error import HTTPError
         body = b'{"type":"error","error":{"type":"rate_limit_error","message":"private details"}}'
         with self.assertRaises(design.GateError) as err:
-            self.run_infer(KIMI, [HTTPError('private', 429, 'private', Message(), BytesIO(body))])
+            self.run_infer(COMPAT, [HTTPError('private', 429, 'private', Message(), BytesIO(body))])
         self.assertEqual(str(err.exception), 'Messages API completion: HTTP 429 code=rate_limit_error')
         self.open.assert_called_once()
 
     def test_anthropic_unfinished_or_relabelled_rejected(self):
         for over in (dict(stop_reason='max_tokens'), dict(model='other'), dict(id='chatcmpl-x')):
             with self.subTest(over=over), self.assertRaises(design.GateError):
-                self.run_infer(KIMI, [self.message(**over)])
+                self.run_infer(COMPAT, [self.message(**over)])
 
     def test_key_isolation(self):
         with self.assertRaises(design.GateError):
-            self.run_infer(KIMI, [], env={'OPENAI_KEY_FOR_DEVELOPER': 'openai-only'})
+            self.run_infer(COMPAT, [], env={'OPENAI_KEY_FOR_DEVELOPER': 'openai-only'})
         self.open.assert_not_called()
 
     def test_openai_compatible(self):
@@ -188,9 +188,9 @@ class Profile(unittest.TestCase):
 
     def test_section_selects_adapter(self):
         import design as d
-        text = self.BASE + 'design: {api: anthropic-messages, base_url: "https://api.kimi.com/coding", ' \
-                           'model: kimi-k2-thinking, max_completion_tokens: 16384}\n'
-        self.assertEqual(d.design_profile(self.api(text), 'a' * 40), KIMI)
+        text = self.BASE + 'design: {api: anthropic-messages, base_url: "https://api.example.com/coding", ' \
+                           'model: demo-model, max_completion_tokens: 16384}\n'
+        self.assertEqual(d.design_profile(self.api(text), 'a' * 40), COMPAT)
 
     def test_invalid_section_closes_gate(self):
         import design as d
@@ -199,9 +199,9 @@ class Profile(unittest.TestCase):
 
     def test_receipt_checks_profile(self):
         import design as d
-        data = dict(provider='anthropic-messages', model='kimi-k2-thinking', generation='msg_1', doc='x',
+        data = dict(provider='anthropic-messages', model='demo-model', generation='msg_1', doc='x',
                     usage=dict(prompt_tokens=1, completion_tokens=1, total_tokens=2))
-        self.assertEqual(d.receipt(data, {}, KIMI)[0], 'kimi-k2-thinking')
+        self.assertEqual(d.receipt(data, {}, COMPAT)[0], 'demo-model')
         with self.assertRaises(d.GateError):
             d.receipt(data, {})  # профиль по умолчанию — OpenAI: чужая квитанция не принимается
 

@@ -30,11 +30,15 @@ class FakeGitHub:
         self.moves, self.posted, self.merged, self.dispatched = [], [], [], []
         self.next_comment = 1000
         self.pr_open = True
+        self.linked = dict(number=77, url='', author={'login':'pfbot13'}, repository={'nameWithOwner':REPO},
+                           headRepository={'nameWithOwner':REPO}, headRefName='feature/1-task',
+                           headRefOid='a'*40, baseRefName='main', closingIssuesReferences={
+                               'nodes':[dict(number=1, repository={'nameWithOwner':REPO})]})
 
     def card(self, number, status, repo=REPO):
         owner, name = repo.split('/')
         self.items.append({'id': f'ITEM{number}', 'fieldValueByName': {'name': status},
-                           'content': {'id': f'I{number}', 'number': number, 'title': f't{number}', 'url': '',
+                           'content': {'author': {'login': owner}, 'id': f'I{number}', 'number': number, 'title': f't{number}', 'url': '',
                                        'repository': {'name': name, 'visibility': 'PUBLIC', 'owner': {'login': owner}}}})
         self.comments.setdefault(number, [])
 
@@ -48,12 +52,17 @@ class FakeGitHub:
     # --- API
     def graphql(self, query, variables):
         if query is board.ITEMS_QUERY:
-            return {'node': {'items': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': self.items}}}
+            self.project = variables['projectId']
+            return {'node': {'items': {'totalCount': len(self.items), 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': self.items}}}
         if query is board.LINKED_PR_QUERY:
             state = 'OPEN' if self.pr_open else 'CLOSED'
-            return {'node': {'timelineItems': {'nodes': [{'source': {'number': 77, 'state': state, 'url': ''}}]}}}
+            return {'node': {'timelineItems': {'nodes': [{'source': dict(self.linked, state=state)}]}}}
+        if query is board.ITEM_QUERY:
+            item = next(i for i in self.items if i['content']['id'] == variables['issueId'])
+            return {'node': {'projectItems': {'nodes': [dict(item, project=dict(id=self.project))]}}}
         if query is board.FIELD_QUERY:
-            names = ['Todo', 'In Progress', 'need review', 'Approved', 'Done']
+            names = ['Todo', 'Design', 'Design Review', 'Design Approved', 'In Progress', 'need review',
+                     'Approved', 'Done']
             return {'node': {'field': {'id': 'F', 'options': [{'id': n, 'name': n} for n in names]}}}
         if query is board.MOVE:
             item = next(i for i in self.items if i['id'] == variables['itemId'])
@@ -82,7 +91,7 @@ class FakeGitHub:
             return {'workflow_run_id': 555}
         if method == 'PUT' and path.endswith('/merge'):
             self.merged.append(int(path.split('/pulls/')[1].split('/')[0]))
-            return {'sha': 'abcdef12'}
+            return {'sha': 'abcdef12', 'merged': True}
         raise AssertionError(f'{method} {path}')
 
 
@@ -100,9 +109,20 @@ class Tick(unittest.TestCase):
 
     def test_approved_is_merged_and_done(self):
         self.gh.card(1, 'Approved')
-        self.assertEqual(self.tick(), 0)
+        with mock.patch.object(self.gh, 'rest', wraps=self.gh.rest) as rest:
+            self.assertEqual(self.tick(), 0)
+            self.assertEqual(rest.call_args.args[2].get('sha'), 'a'*40)
         self.assertEqual(self.gh.merged, [77])
         self.assertEqual(self.gh.status(1), 'Done')
+
+    def test_cross_reference_is_not_merge_authorization(self):
+        self.gh.card(1, 'Approved')
+        for bad in [dict(author={'login':'other'}), dict(repository={'nameWithOwner':'other/repo'}),
+                    dict(headRepository=None), dict(headRefName='feature/2-task'),
+                    dict(closingIssuesReferences={'nodes':[]}), dict(baseRefName='other')]:
+            with self.subTest(bad=bad), mock.patch.dict(self.gh.linked, bad):
+                self.tick()
+                self.assertFalse(self.gh.merged)
 
     def test_todo_starts_agent(self):
         self.gh.card(2, 'Todo')
@@ -229,20 +249,94 @@ class Tick(unittest.TestCase):
         design.assert_not_called()
         self.assertTrue(any('dry-run' in line for line in self.logs))
 
-    def test_design_outcomes(self):
+    # ------------------------------------------------------------ этап design (#23)
+
+    def gated(self, design, review=None, **kw):
+        return self.tick(config=cfg(stages=('design', 'develop')), design=design, review=review, **kw)
+
+    def test_design_todo_goes_to_design_one_at_a_time(self):
         self.gh.card(1, 'Todo')
         self.gh.card(2, 'Todo')
-        outcomes = {1: 'gate: нет критериев', 2: 'ready'}
-        self.tick(config=cfg(stages=('design', 'develop')),
-                  design=lambda item: outcomes[item['content']['number']])
-        self.assertEqual(self.gh.dispatched, ['2'])  # отказ Design не блокирует очередь
-        self.gh.dispatched.clear()
-        self.gh.card(3, 'Todo')
-        self.gh.items = [i for i in self.gh.items if i['content']['number'] == 3]
-        self.tick(config=cfg(stages=('design', 'develop')), design=lambda item: 'pending')
-        self.assertEqual((self.gh.dispatched, self.gh.status(3)), ([], 'Todo'))
-        self.tick(config=cfg(stages=('design', 'develop')), design=lambda item: 'waiting')
-        self.assertEqual(self.gh.status(3), 'In Progress')
+        calls = []
+        self.gated(lambda item: calls.append(item['content']['number']) or ('pending', ''))
+        self.assertEqual((self.gh.status(1), self.gh.status(2), calls), ('Design', 'Todo', [1]))
+        self.assertEqual(self.gh.dispatched, [])  # агент без одобрения дизайна не стартует
+        self.gated(lambda item: calls.append(item['content']['number']) or ('pending', ''))
+        self.assertEqual((self.gh.status(2), calls), ('Todo', [1, 1]))  # второй ждёт, пока идёт первый
+
+    def test_design_ready_goes_to_review_and_notifies(self):
+        self.gh.card(1, 'Design')
+        url = f'https://github.com/{REPO}/issues/1#issuecomment-4242'
+        seen = []
+        self.gated(lambda item: ('ready', url), review=lambda card, u: seen.append((card.number, card.design_id, u)))
+        self.assertEqual(self.gh.status(1), 'Design Review')
+        self.assertEqual(seen, [(1, 4242, url)])
+        self.assertEqual(self.gh.dispatched, [])
+
+    def test_design_review_waits_for_human_and_retries_notice(self):
+        self.gh.card(1, 'Design Review')
+        self.gh.say(1, 'pfbot13', '<!-- fabric:design:v3 abc -->\n**Design**')
+        seen, design = [], mock.Mock()
+        self.gated(design, review=lambda card, u: seen.append(u))
+        design.assert_not_called()
+        self.assertEqual((self.gh.moves, self.gh.dispatched), ([], []))
+        self.assertEqual(seen, [f'https://github.com/{REPO}/issues/1#issuecomment-{self.gh.next_comment}'])
+
+    def test_design_notice_failure_does_not_fail_tick(self):
+        self.gh.card(1, 'Design')
+
+        def broken(card, url):
+            raise OSError('mattermost down')
+        self.assertEqual(self.gated(lambda item: ('ready', f'https://github.com/{REPO}/issues/1#issuecomment-7'),
+                                    review=broken), 0)
+        self.assertEqual(self.gh.status(1), 'Design Review')
+
+    def test_design_approved_starts_agent(self):
+        self.gh.card(1, 'Design Approved')
+        self.gh.card(2, 'Todo')
+        self.gated(lambda item: ('pending', ''))
+        self.assertEqual(self.gh.dispatched, ['1'])
+        self.assertEqual((self.gh.status(1), self.gh.status(2)), ('In Progress', 'Design'))
+
+    def test_design_only_contract_never_dispatches_develop(self):
+        self.gh.card(1, 'Design Approved')
+        self.tick(cfg(stages=('design',)))
+        self.assertFalse(self.gh.dispatched or self.gh.moves)
+
+    def test_design_gate_parks_with_question_in_design(self):
+        self.gh.card(1, 'Design')
+        self.gated(lambda item: ('gate: нет критериев', ''))
+        self.assertEqual(self.gh.status(1), 'Design')
+        self.assertEqual(self.markers(1), [dp.MARK_HUMAN])
+        self.gh.posted.clear()
+        design = mock.Mock(return_value=('pending', ''))
+        self.gated(design)  # ждём человека: Design не повторяется
+        design.assert_not_called()
+        self.assertEqual(self.gh.posted, [])
+        self.gh.say(1, 'alex-pf', 'уточнение')
+        self.gated(design)
+        design.assert_called_once()
+
+    def test_design_waiting_keeps_card_in_design(self):
+        self.gh.card(1, 'Design')
+        self.gated(lambda item: ('waiting', ''))
+        self.assertEqual((self.gh.status(1), self.gh.moves), ('Design', []))
+
+    def test_interrupted_with_design_returns_to_design_approved(self):
+        self.gh.card(1, 'In Progress')
+        self.gh.say(1, 'pfbot13', f'<!-- fabric:dispatch 9 {ago(90)} -->')
+        self.gh.runs[9] = 'completed'
+        self.gated(mock.Mock())
+        self.assertEqual(self.gh.status(1), 'Design Approved')
+
+    def test_quota_pause_holds_design_start(self):
+        self.gh.card(1, 'Todo')
+        self.gh.card(2, 'Done')
+        self.gh.say(1, 'pfbot13', f'<!-- fabric:quota-until {dp.iso(dp.now() + timedelta(minutes=20))} -->')
+        design = mock.Mock()
+        self.gated(design)
+        design.assert_not_called()
+        self.assertEqual(self.gh.status(1), 'Todo')
 
     def test_error_in_one_card_does_not_stop_tick(self):
         self.gh.card(1, 'In Progress')

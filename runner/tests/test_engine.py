@@ -75,9 +75,11 @@ class EngineRun(unittest.TestCase):
         dump = Path(self.tmp.name) / 'env.txt'
         secret, bot = 'sk-live-secret-123456', 'gho_bot_token_abcdef'
         result, log = self.run_fake(LLM_API_KEY=secret, FABRIC_BOT_TOKEN=bot, GH_TOKEN=bot, GITHUB_TOKEN=bot,
+                                    DASHBOARD_TOKEN=bot,
                                     FABRIC_FAKE_ENV_DUMP=dump, FABRIC_FAKE_EXIT=1,
                                     FABRIC_FAKE_OUTPUT=f'key={secret} token={bot}')
         names = set(dump.read_text().split())
+        self.assertNotIn('DASHBOARD_TOKEN', names)
         self.assertIn('LLM_API_KEY', names)  # ключ провайдера — адаптеру
         self.assertTrue(names.isdisjoint(engine.FORBIDDEN_ENV), names & set(engine.FORBIDDEN_ENV))
         for text in (log, result.log_tail):
@@ -92,6 +94,15 @@ class EngineRun(unittest.TestCase):
         for name in ('FABRIC_PROMPT_FILE', 'FABRIC_WORKDIR', 'FABRIC_MODEL', 'FABRIC_PROVIDER',
                      'FABRIC_REASONING', 'FABRIC_TIMEOUT_SEC'):
             self.assertIn(name, names)
+
+    def test_adapter_only_receives_own_login_and_no_actions_command_files(self):
+        names = ('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY')
+        env = dict.fromkeys(names, 'fixture')
+        env.update(CODEX_AUTH_JSON='fixture-json', LLM_API_KEY='fixture-key')
+        for adapter, allowed in [('hermes', 'LLM_API_KEY'), ('codex', 'CODEX_AUTH_JSON')]:
+            with self.subTest(adapter=adapter):
+                actual = engine.engine_env(config(adapter), self.work/'prompt', self.work, 1, env)
+                self.assertEqual(set(actual) & set(env), {allowed})
 
     def test_missing_adapter(self):
         result = engine.run(config(), 'p', self.work, env=self.env, engines_dir=Path(self.tmp.name))
@@ -142,10 +153,10 @@ class Adapters(unittest.TestCase):
             prompt = Path(tmp) / 'p.md'
             prompt.write_text('hello')
             base = {'PATH': f'{bin_dir}:/usr/bin:/bin', 'FABRIC_PROMPT_FILE': str(prompt), 'FABRIC_WORKDIR': tmp,
-                    'FABRIC_MODEL': 'kimi-k2', 'FABRIC_TIMEOUT_SEC': '30', 'LLM_API_KEY': 'sk-secret-xyz',
-                    'LLM_BASE_URL': 'https://api.kimi.com/coding',
+                    'FABRIC_MODEL': 'demo-k2', 'FABRIC_TIMEOUT_SEC': '30', 'LLM_API_KEY': 'sk-secret-xyz',
+                    'LLM_BASE_URL': 'https://api.example.com/coding',
                     'RUNNER_TEMP': tmp}
-            for cli, extra in (('hermes', {'FABRIC_PROVIDER': 'kimi-coding'}), ('codex', {})):
+            for cli, extra in (('hermes', {'FABRIC_PROVIDER': 'openrouter'}), ('codex', {})):
                 with self.subTest(cli=cli):
                     record.write_text('')
                     proc = subprocess.run(['bash', str(REPO_ENGINES / cli / 'run.sh')], env=dict(base, **extra),
@@ -157,12 +168,12 @@ class Adapters(unittest.TestCase):
                             self.assertNotIn('sk-secret-xyz', line)
                     self.assertIn('stdin=sk-secret-xyz', lines)   # ключ уходит в CLI только через stdin
                     self.assertIn('env-key=', lines)              # и не остаётся в env агента
-                    run_args = [line for line in lines if line.startswith('args:') and 'kimi-k2' in line]
+                    run_args = [line for line in lines if line.startswith('args:') and 'demo-k2' in line]
                     self.assertEqual(len(run_args), 1)
                     if cli == 'hermes':
-                        self.assertIn('auth add kimi-coding --type api-key', lines[0])
-                        self.assertIn('--provider kimi-coding', run_args[0])
-                        self.assertIn('--base-url https://api.kimi.com/coding', run_args[0])
+                        self.assertIn('auth add openrouter --type api-key', lines[0])
+                        self.assertIn('--provider openrouter', run_args[0])
+                        self.assertIn('--base-url https://api.example.com/coding', run_args[0])
 
 
 if __name__ == '__main__':

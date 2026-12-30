@@ -59,8 +59,8 @@ def run(model, instructions, source):
                 or result.get('completed', True) is not True or runtime.get('provider') != 'openai-codex'
                 or runtime.get('model') != model or not isinstance(doc, str) or not doc.strip()):
             raise GateError('Hermes не подтвердил завершение выбранной моделью Codex')
-        usage = result['usage']
+        usage = result.get('usage') or {}
         return dict(provider='hermes-api', model=model, generation=rid, doc=doc,
-                    usage=dict(prompt_tokens=usage['input_tokens'], completion_tokens=usage['output_tokens'],
-                               total_tokens=usage['total_tokens']))
+                    usage=dict(prompt_tokens=usage.get('input_tokens'), completion_tokens=usage.get('output_tokens'),
+                               total_tokens=usage.get('total_tokens'), cost_usd=usage.get('cost_usd')))
     raise GateError('таймаут Hermes; повторный запрос не отправлен')

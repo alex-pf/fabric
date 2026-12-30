@@ -26,9 +26,10 @@ EXIT_STATUS = {0: DONE, 75: QUOTA, 124: TIMEOUT}
 QUOTA_MARKERS = ('http 429', 'status code: 429', 'error code: 429', ' 429 ', 'rate limit', 'ratelimit',
                  'rate_limit', 'usage limit', 'quota', 'too many requests')
 # Ничего из этого не передаётся агенту: действия в GitHub выполняет только код workflow.
-FORBIDDEN_ENV = ('FABRIC_BOT_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'MM_BOT_TOKEN',
+FORBIDDEN_ENV = ('HERMES_API_TOKEN', 'OPENAI_KEY_FOR_DEVELOPER', 'MM_URL', 'MM_ALEX_USER_ID',
+                 'FABRIC_BOT_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'DASHBOARD_TOKEN', 'MM_BOT_TOKEN',
                  'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL')
-SECRET_ENV = ('LLM_API_KEY', 'CODEX_AUTH_JSON', *FORBIDDEN_ENV)
+SECRET_ENV = ('LLM_BASE_URL', 'LLM_API_KEY', 'CODEX_AUTH_JSON', *FORBIDDEN_ENV)
 TAIL_LINES = 60
 GRACE_SEC = 60  # сверх таймаута адаптера: он сам обрывает CLI и выходит с 124
 
@@ -56,7 +57,12 @@ def classify(code: int, log: str) -> str:
 
 
 def engine_env(cfg, prompt_file: Path, workdir: Path, timeout_sec: int, base_env) -> dict:
-    env = {k: v for k, v in base_env.items() if k not in FORBIDDEN_ENV}
+    commands = {'GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY'}
+    env = {k: v for k, v in base_env.items() if k not in FORBIDDEN_ENV and k not in commands}
+    if cfg.engine.name != 'codex':
+        env.pop('CODEX_AUTH_JSON', None)
+    elif env.get('CODEX_AUTH_JSON'):
+        env.pop('LLM_API_KEY', None)
     env.update(FABRIC_PROMPT_FILE=str(prompt_file), FABRIC_WORKDIR=str(workdir),
                FABRIC_MODEL=cfg.engine.model, FABRIC_PROVIDER=cfg.engine.provider,
                FABRIC_REASONING=cfg.engine.reasoning, FABRIC_TIMEOUT_SEC=str(timeout_sec))
