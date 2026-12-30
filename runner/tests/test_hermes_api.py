@@ -199,7 +199,8 @@ class Compatibility(unittest.TestCase):
         import design
         template = (design.ROOT / 'templates/g1/fabric-design.yml').read_bytes()
         legacy = b''.join(line for line in template.splitlines(keepends=True)
-                          if b'HERMES_API_' not in line and b'FABRIC_GATEWAY_' not in line)
+                          if b'HERMES_API_' not in line and b'CLAUDE_CODE_OAUTH_TOKEN' not in line
+                          and b'Claude Code' not in line and b'claude-code' not in line)
         legacy = legacy.replace(b'timeout-minutes: 30', b'timeout-minutes: 15')
         content = base64.b64encode(legacy.replace(b'FABRIC_COMMIT_SHA', b'a'*40)).decode()
         api = lambda *args: dict(type='file', encoding='base64', content=content)

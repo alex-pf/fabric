@@ -13,7 +13,7 @@ import design
 import fabric_config as fc
 
 CONFIG = dict(version=1, board='PVT_abcd', stages=['design', 'develop'], humans=['owner', 'editor'],
-              checks=['python3 -m unittest'], engine=dict(name='gateway', model='dev', lead='boss', reviewer='critic',
+              checks=['python3 -m unittest'], engine=dict(name='models', model='dev', lead='boss', reviewer='critic',
               files=['lib/a.py', 'lib/b.py', 'tests/test_a.py']),
               delivery=dict(preview_url='https://preview.example.org/{issue}/',
                             health_url='https://preview.example.org/{issue}/version.json'))
@@ -147,7 +147,7 @@ class Team(unittest.TestCase):
             self.calls.append((model, instructions, source))
             reply = next(replies)
             doc = reply if isinstance(reply, str) else reply_doc(reply)
-            return dict(generation=f'gw_{len(self.calls):032x}', model=model, doc=doc)
+            return dict(generation=f'call_{len(self.calls):032x}', model=model, doc=doc)
         cfg = fc.parse(dict(CONFIG, limits=limits, **({'engine': engine} if engine else {})))
         result = self.team.execute(cfg, copy.deepcopy(self.context), run)
         self.context['files'].update(result['replace'])

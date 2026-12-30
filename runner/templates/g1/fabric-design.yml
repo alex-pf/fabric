@@ -35,6 +35,8 @@ jobs:
           python-version: '3.12'
       - name: Install pinned parser for .fabric.yaml
         run: python3 -m pip install --require-hashes -r runner/requirements.txt
+      - name: Install pinned Claude Code
+        run: npm install --global @anthropic-ai/claude-code@2.1.358
       - name: Rebuild public context from GitHub
         env:
           ISSUE: ${{ inputs.issue }}
@@ -43,9 +45,7 @@ jobs:
         run: python3 -Es runner/hosted_design.py prepare
       - name: Generate text without tools
         env:
-          FABRIC_GATEWAY_HOST: ${{ vars.FABRIC_GATEWAY_HOST }}
-          FABRIC_GATEWAY_KNOWN_HOSTS: ${{ vars.FABRIC_GATEWAY_KNOWN_HOSTS }}
-          FABRIC_GATEWAY_KEY: ${{ secrets.FABRIC_GATEWAY_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           HERMES_API_URL: ${{ vars.HERMES_API_URL }}
           HERMES_API_TOKEN: ${{ secrets.HERMES_API_TOKEN }}
           OPENAI_KEY_FOR_DEVELOPER: ${{ secrets.OPENAI_KEY_FOR_DEVELOPER }}

@@ -123,8 +123,8 @@ jobs:
     if: needs.config.outputs.remote == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ fromJSON(needs.config.outputs.job_timeout_minutes) }}
-    # Ключ шлюза и ключ Hermes лежат в разных Environment: выбранный движок не видит чужой.
-    environment: ${{ needs.config.outputs.engine_name == 'gateway' && 'fabric-models' || 'fabric-hermes' }}
+    # Ключи моделей лежат в одном Environment с Design; ключ Hermes — в отдельном.
+    environment: ${{ needs.config.outputs.engine_name == 'models' && 'fabric-design' || 'fabric-hermes' }}
     outputs:
       head: ${{ steps.bundle.outputs.head }}
       check: ${{ steps.bundle.outputs.check }}
@@ -151,13 +151,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ISSUE: ${{ inputs.issue }}
         run: python3 -Es fabric/runner/remote_develop.py prepare
-      - name: Request proposal (no checkout tools on VPS)
+      - name: Install pinned Claude Code
+        if: needs.config.outputs.engine_name == 'models'
+        run: npm install --global @anthropic-ai/claude-code@2.1.358
+      - name: Request proposal (models have no tools)
         env:
           HERMES_API_URL: ${{ vars.HERMES_API_URL }}
           HERMES_API_TOKEN: ${{ secrets.HERMES_API_TOKEN }}
-          FABRIC_GATEWAY_HOST: ${{ vars.FABRIC_GATEWAY_HOST }}
-          FABRIC_GATEWAY_KNOWN_HOSTS: ${{ vars.FABRIC_GATEWAY_KNOWN_HOSTS }}
-          FABRIC_GATEWAY_KEY: ${{ secrets.FABRIC_GATEWAY_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.config.outputs.engine_name == 'models' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          GIGACHAT_API_KEY: ${{ needs.config.outputs.engine_name == 'models' && secrets.GIGACHAT_API_KEY || '' }}
         run: python3 -Es fabric/runner/remote_develop.py infer
       - id: bundle
         env:

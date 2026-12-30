@@ -85,14 +85,14 @@ class Actions(unittest.TestCase):
         replies = iter(responses)
         def run(model, instructions, source):
             self.calls.append(source)
-            return dict(generation=f'gw_{len(self.calls):032x}', model=model, doc=reply_doc(next(replies)))
+            return dict(generation=f'call_{len(self.calls):032x}', model=model, doc=reply_doc(next(replies)))
         tmp = self.root/rid
         tmp.mkdir()
         env = dict(GITHUB_REPOSITORY='alex-pf/g1', GITHUB_SHA=self.sha, GITHUB_REF='refs/heads/main',
                    GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_ATTEMPT='1', RUNNER_TEMP=str(tmp),
                    GITHUB_RUN_ID=rid, GH_TOKEN='fixture', ISSUE='7', GITHUB_OUTPUT=str(tmp/'outputs'))
         with patch.dict(os.environ, env, clear=True), patch.object(dev, 'GitHub', return_value=self), \
-                patch.object(dev.gateway, 'run', side_effect=run), \
+                patch.object(dev.models, 'run', side_effect=run), \
                 patch.object(design, 'collect', return_value=('c'*64, {'критерии':{'AC1':'работает'}}, [])):
             proposal = self.clone('proposal'+rid)
             for mode in ('prepare', 'infer', 'bundle'):

@@ -39,9 +39,9 @@ limits:                         # всё необязательно, ниже �
 |---|---|---|
 | `version` | да | Версия контракта, сейчас только `1`. |
 | `board` | да | Node-id доски продукта (`PVT_…`), которую опрашивает диспетчер. |
-| `engine.name` | да | Имя адаптера движка агента. Для локального движка нужен `engines/<name>/run.sh`; `gateway` и `hermes-api` — отдельная удалённая джоба. |
-| `engine.files` | для `gateway` и `hermes-api` | Что агенты читают и меняют. Для `hermes-api` — точный список существующих файлов. Для `gateway` допустимы маски `каталог/**`, под ними можно создавать новые файлы. |
-| `engine.lead`, `engine.reviewer` | нет | Только `gateway`: модель лида (план и приёмка) и независимого ревьюера. Без `lead` работает `model`, без `reviewer` — `lead`. |
+| `engine.name` | да | Имя адаптера движка агента. Для локального движка нужен `engines/<name>/run.sh`; `models` и `hermes-api` — отдельная удалённая джоба. |
+| `engine.files` | для `models` и `hermes-api` | Что агенты читают и меняют. Для `hermes-api` — точный список существующих файлов. Для `models` допустимы маски `каталог/**`, под ними можно создавать новые файлы. |
+| `engine.lead`, `engine.reviewer` | нет | Только `models`: модель лида (план и приёмка) и независимого ревьюера. Без `lead` работает `model`, без `reviewer` — `lead`. |
 | `engine.model` | да | Модель в обозначениях движка. |
 | `engine.provider` | нет | Провайдер, если движок мультипровайдерный (например, `openrouter` у `hermes`). |
 | `engine.reasoning` | нет | Уровень рассуждений, если движок его поддерживает. |
@@ -49,7 +49,7 @@ limits:                         # всё необязательно, ниже �
 | `setup` | нет | Shell-команды подготовки тулчейна, выполняются одним bash-скриптом с `set -euo pipefail` в корне продукта. Ставьте инструменты в одноразовый `$FABRIC_TOOLS`. Добавляйте пути для проверок через `$GITHUB_PATH`. |
 | `checks` | да | Команды ворот качества. Этап агента прогоняет их после работы агента; красные — раунд исправлений, затем вопрос человеку вместо PR. Это фильтр до PR, а не замена CI продукта: обязательные проверки ruleset на PR остаются главными воротами. |
 | `humans` | да | GitHub-логины людей. Только их ответ снимает паузу `needs-human`. |
-| `design.api` | нет | Адаптер API этапа Design: `openai` (по умолчанию), `anthropic-messages` (Anthropic и совместимые), `openai-compatible` (chat/completions, например OpenRouter), `hermes-api` (Codex через выделенный Hermes API Server), `gateway` ([шлюз моделей](model-gateway.md)). Один запрос без инструментов на версию контекста, квитанция с моделью, ID ответа и токенами — для всех адаптеров. |
+| `design.api` | нет | Адаптер API этапа Design: `openai` (по умолчанию), `anthropic-messages` (Anthropic и совместимые), `openai-compatible` (chat/completions, например OpenRouter), `hermes-api` (Codex через выделенный Hermes API Server), `models` ([роли на моделях](models.md)). Один запрос без инструментов на версию контекста, квитанция с моделью, ID ответа и токенами — для всех адаптеров. |
 | `design.model` | с `design` | Модель Design. Квитанция с другой моделью отвергается. |
 | `design.base_url` | для `openai-compatible` | HTTPS-адрес API. Для `anthropic-messages` по умолчанию `https://api.anthropic.com`. |
 | `design.max_completion_tokens` | нет | Лимит ответа, 1–32768, по умолчанию 8192. У «думающих» моделей сюда входят и токены рассуждения. |
@@ -66,7 +66,7 @@ limits:                         # всё необязательно, ниже �
 | Поле | Ограничения и смысл |
 |---|---|
 | `trusted_authors` | Непустой список авторов исходных issue. По умолчанию совпадает с `humans`. Ответы принимаются только от `humans`. |
-| `delivery` | Необязательная секция. Требует `stages: [design, develop]`, `engine.name: gateway` или `hermes-api`, исходники и тесты в `engine.files`. |
+| `delivery` | Необязательная секция. Требует `stages: [design, develop]`, `engine.name: models` или `hermes-api`, исходники и тесты в `engine.files`. |
 | `delivery.visual_labels` | Непустой список меток без учёта регистра. По умолчанию ui, ux, visual. Также учитываются слова про экран, интерфейс, макет, виджет и кнопку. |
 | `delivery.max_tasks` | От 1 до 8 подзадач у лида, по умолчанию 4. |
 | `delivery.preview_url` | Для внешнего стенда вне G1 задаётся вместе с `health_url`. |

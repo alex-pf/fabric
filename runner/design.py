@@ -270,15 +270,15 @@ def design_profile(api, sha):
     return default_profile() if profile == default_profile() else profile
 
 
-GENERATION_ID = {'gateway': r'gw_[a-f0-9]{32}', 'hermes-api': r'run_[a-f0-9]{32}', 'openai': r'chatcmpl-[A-Za-z0-9_-]{1,200}', 'anthropic-messages': r'msg_[A-Za-z0-9_-]{1,200}',
+GENERATION_ID = {'models': r'call_[a-f0-9]{32}', 'hermes-api': r'run_[a-f0-9]{32}', 'openai': r'chatcmpl-[A-Za-z0-9_-]{1,200}', 'anthropic-messages': r'msg_[A-Za-z0-9_-]{1,200}',
                  'openai-compatible': r'[A-Za-z0-9_.:-]{1,200}'}
 
 
 def provider_label(profile):
     if profile['api'] == 'hermes-api':
         return 'Hermes API / Codex'
-    if profile['api'] == 'gateway':
-        return 'Шлюз моделей Fabric'
+    if profile['api'] == 'models':
+        return 'Claude Code'
     if profile['api'] == 'openai':
         return 'OpenAI API'
     host = urlsplit(profile['base_url'] or 'https://api.anthropic.com').hostname
@@ -379,7 +379,7 @@ def ensure(api, item, wait=None, *, sha=None, issue_only=False):
         raise GateError('Design доступен только для публичных задач G1')
     base, sha = BASE, sha or main_sha(api)
     profile = design_profile(api, sha)
-    verify_workflow(api, sha, current=profile['api'] in ('hermes-api', 'gateway'))
+    verify_workflow(api, sha, current=profile['api'] in ('hermes-api', 'models'))
     version, ctx, comments = collect(api, num, sha)
     criteria = ctx['критерии']
     if not criteria:
