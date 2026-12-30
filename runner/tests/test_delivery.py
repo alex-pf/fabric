@@ -88,7 +88,7 @@ class Discussion(unittest.TestCase):
             version, _, _ = self.collect()
         data = {'задача': 'alex-pf/g1#1', 'заголовок': 'Task', 'постановка': self.issue['body'],
                 'критерии': {'AC1':'работает'}, 'обсуждение': [], 'источники': {}}
-        self.assertEqual(version, design.digest(['hosted-design-v4', fc.parse(old).design, 'a'*40,
+        self.assertEqual(version, design.digest(['hosted-design-v5', fc.parse(old).design,
                                                  design.SKILL.read_text(), data]))
 
     def test_edited_bot_grant_cannot_authorize_spending(self):
@@ -230,7 +230,8 @@ class Team(unittest.TestCase):
                                                self.plan['tasks'][0], {}), {'lib/a.py':'x = 1\n'})
         good = self.plan['tasks']
         for bad in ([], good*2, good[:2], [dict(good[0], role='test'), good[2]], [dict(good[0], files=['.github/x.yml']), good[2]],
-                    [dict(good[0], files=['lib/../x.py']), good[2]], [dict(good[0], context=['lib/none.py']), good[2]]):
+                    [dict(good[0], files=['lib/../x.py']), good[2]], [dict(good[0], context=['lib/none.py']), good[2]],
+                    [dict(good[0], files=['lib/a.py', 'lib/b.py']), good[2]], [dict(good[0], goal='я'*3001), good[2]]):
             with self.subTest(bad=bad), self.assertRaises(design.GateError):
                 self.team.plan_tasks(dict(tasks=bad), self.context['files'], CONFIG['engine']['files'], 4, first=True)
 
@@ -249,6 +250,29 @@ class Team(unittest.TestCase):
         result = self.step([dict(tasks=[task('test', 'fix', 'tests/test_a.py')]), dict(write={'tests/test_a.py':'fixed'})],
                            fix_rounds=0)
         self.assertEqual(result['state']['phase'], 'check')
+
+    def test_model_outage_keeps_finished_work(self):
+        from models import Unavailable
+        def outage(after):
+            replies = iter(after)
+            def run(model, instructions, source):
+                self.calls.append((model, instructions, source))
+                reply = next(replies, None)
+                if reply is None:
+                    raise Unavailable('GigaChat: HTTP 504')
+                return dict(generation=f'call_{len(self.calls):032x}', model=model, doc=reply_doc(reply))
+            result = self.team.execute(fc.parse(CONFIG), copy.deepcopy(self.context), run)
+            self.context['files'].update(result['replace'])
+            self.context['state'] = result['state']
+            return result
+        first = outage(self.responses[:2])
+        self.assertEqual((first['state']['phase'], first['state']['index'], first['replace']), ('implement', 1, {'lib/a.py':'A\n'}))
+        self.assertFalse(first['question'])
+        self.assertEqual([bool(outage([])['question']) for _ in range(3)], [False, False, True])
+        done = self.step(self.responses[2:])
+        self.assertEqual(self.roles(done), ['implementer', 'tester'])
+        self.assertEqual(done['state']['phase'], 'check')
+        self.assertNotIn('stalls', done['state'])
 
     def test_lead_question_pauses_and_generation_cannot_be_reused(self):
         first = self.step([dict(question='нужна помощь')])

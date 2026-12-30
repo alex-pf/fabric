@@ -17,7 +17,7 @@ engine:
   reviewer: claude-opus-5-6
   files: [lib/**, test/**]
 delivery:
-  max_tasks: 8
+  max_tasks: 12
   visual_labels: [ui, ux, visual, экран]
   prices: {}  # подписки: стоимость запроса неизвестна
 setup:

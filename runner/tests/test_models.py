@@ -50,26 +50,41 @@ class Models(unittest.TestCase):
         with self.assertRaisesRegex(design.GateError, 'CLAUDE_CODE_OAUTH_TOKEN'):
             self.claude(ANSWER, CLAUDE_CODE_OAUTH_TOKEN=' ')
 
-    def test_gigachat_requires_complete_answer(self):
-        def ask(reply, **env):
-            opener = Mock()
-            if isinstance(reply, Exception):
-                opener.open.side_effect = reply
-            else:
-                opener.open.return_value = BytesIO(json.dumps(reply).encode())
-            with patch.dict(os.environ, dict(dict(GIGACHAT_API_KEY='key'), **env), clear=True), \
-                    patch.object(models.request, 'build_opener', return_value=opener):
-                return models.run('GigaChat-4-708B-A41B', 's', 'u'), opener
-        good = dict(choices=[dict(finish_reason='stop', message=dict(content='код'))], usage=dict(prompt_tokens=3, completion_tokens=4))
-        reply, opener = ask(good)
+    def ask(self, *replies, **env):
+        opener = Mock()
+        opener.open.side_effect = [r if isinstance(r, Exception) else BytesIO(r) for r in replies]
+        with patch.dict(os.environ, dict(dict(GIGACHAT_API_KEY='key'), **env), clear=True), \
+                patch.object(models.request, 'build_opener', return_value=opener), patch.object(models.time, 'sleep'):
+            return models.run('GigaChat-4-708B-A41B', 's', 'u'), opener
+
+    @staticmethod
+    def sse(*texts, finish='stop', usage=True):
+        chunks = [dict(choices=[dict(delta=dict(content=t))]) for t in texts]
+        chunks.append(dict(choices=[dict(delta={}, finish_reason=finish)]))
+        if usage:
+            chunks.append(dict(choices=[], usage=dict(prompt_tokens=3, completion_tokens=4)))
+        return ''.join(f'data: {json.dumps(c)}\n\n' for c in chunks).encode() + b'data: [DONE]\n\n'
+
+    def test_gigachat_streams_long_answers(self):
+        reply, opener = self.ask(self.sse('ко', 'д'))
         self.assertEqual((reply['doc'], reply['usage']['total_tokens']), ('код', 7))
-        self.assertEqual(opener.open.call_args.args[0].get_header('Authorization'), 'Bearer key')
-        cut = dict(good, choices=[dict(good['choices'][0], finish_reason='length')])
-        for bad in [cut, {}, OSError(), HTTPError('u', 401, 'private', Message(), BytesIO(b''))]:
-            with self.subTest(bad=bad), self.assertRaises(design.GateError):
-                ask(bad)
+        req = opener.open.call_args.args[0]
+        self.assertEqual(req.get_header('Authorization'), 'Bearer key')
+        self.assertIs(json.loads(req.data)['stream'], True)
+
+    def test_gigachat_retries_only_temporary_failures(self):
+        def http(code):
+            return HTTPError('u', code, 'private', Message(), BytesIO(b''))
+        reply, opener = self.ask(http(504), self.sse('обрыв', finish=None), self.sse('код'))
+        self.assertEqual((reply['doc'], opener.open.call_count), ('код', 3))
+        with self.assertRaises(models.Unavailable):
+            self.ask(http(504), http(429), OSError())
+        for bad in [http(401), self.sse('x', finish='length')]:
+            with self.subTest(bad=bad), self.assertRaises(design.GateError) as caught:
+                self.ask(bad)
+            self.assertNotIsInstance(caught.exception, models.Unavailable)
         with self.assertRaisesRegex(design.GateError, 'GIGACHAT_API_KEY'):
-            ask(good, GIGACHAT_API_KEY='')
+            self.ask(GIGACHAT_API_KEY='')
 
     def test_unknown_model_is_rejected_before_any_call(self):
         with self.assertRaises(design.GateError):

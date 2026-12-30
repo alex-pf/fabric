@@ -9,9 +9,16 @@ from pathlib import Path
 import secrets
 import subprocess
 import tempfile
+import time
+from http.client import HTTPException
 from urllib import error, request
 
 from design import GateError, MAX_BYTES, NoRedirect
+
+
+class Unavailable(GateError):
+    """Временный сбой модели: сделанное в запуске нужно сохранить и продолжить позже."""
+
 
 GENERATION = r'call_[a-f0-9]{32}'
 MAX_REPLY = 400_000
@@ -36,7 +43,7 @@ def claude(model, instructions, source):
                 env=dict(PATH=os.environ.get('PATH', '/usr/bin:/bin'), HOME=str(home), LANG='C.UTF-8',
                          CLAUDE_CODE_OAUTH_TOKEN=token, DISABLE_AUTOUPDATER='1'))
         except subprocess.TimeoutExpired:
-            raise GateError('Claude: таймаут; запрос не повторялся') from None
+            raise Unavailable('Claude: таймаут; запрос не повторялся') from None
         except OSError:
             raise GateError('Claude Code не установлен на раннере') from None
     try:
@@ -44,7 +51,8 @@ def claude(model, instructions, source):
         status = reply.get('api_error_status')
         if reply.get('is_error') or reply.get('subtype') != 'success' or reply.get('stop_reason') != 'end_turn':
             reason = {401: 'токен отклонён', 403: 'токен отклонён', 429: 'исчерпан лимит подписки'}.get(status, 'нет полного ответа')
-            raise GateError(f'Claude: {reason}' + (f' (HTTP {status})' if type(status) is int else ''))
+            kind = GateError if status in (401, 403) else Unavailable
+            raise kind(f'Claude: {reason}' + (f' (HTTP {status})' if type(status) is int else ''))
         usage = reply['usage']
         prompt = sum(usage.get(k) or 0 for k in
                      ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'))
@@ -53,26 +61,60 @@ def claude(model, instructions, source):
         raise GateError('Claude: ответ не разобран') from None
 
 
+def stream_reply(lines, limit):
+    """Собирает ответ из SSE. Без finish_reason=stop и расхода токенов ответ считается обрезанным."""
+    parts, size, finish, usage = [], 0, None, None
+    for raw in lines:
+        line = raw.decode('utf-8').strip()
+        if time.monotonic() > limit:
+            raise Unavailable('GigaChat: таймаут')
+        if not line.startswith('data:') or line == 'data: [DONE]':
+            continue
+        chunk = json.loads(line[5:])
+        if 'error' in chunk:
+            raise Unavailable('GigaChat: ошибка в потоке')
+        usage = chunk.get('usage') or usage
+        for choice in chunk.get('choices') or []:
+            text = (choice.get('delta') or {}).get('content') or ''
+            parts.append(text)
+            size += len(text)
+            finish = choice.get('finish_reason') or finish
+        if size > MAX_REPLY:
+            raise GateError('GigaChat: слишком большой ответ')
+    if finish is None or not usage:
+        raise Unavailable('GigaChat: поток оборван')
+    if finish != 'stop':
+        raise GateError('GigaChat: ответ обрезан')
+    return ''.join(parts), usage['prompt_tokens'], usage['completion_tokens']
+
+
 def gigachat(model, instructions, source):
     key = os.environ.get('GIGACHAT_API_KEY', '').strip()
     if not key:
         raise GateError('не задан секрет GIGACHAT_API_KEY')
-    body = dict(model=model, max_tokens=32000, temperature=0.1, stream=False,
+    # Поток обязателен: ответ целиком прокси GigaChat обрывает через минуту с HTTP 504.
+    # Ответ длиннее ~6 тысяч токенов не приходит и потоком, поэтому лид даёт в задаче один файл.
+    body = dict(model=model, max_tokens=32000, temperature=0.1, stream=True, stream_options=dict(include_usage=True),
                 messages=[dict(role='system', content=instructions), dict(role='user', content=source)])
     req = request.Request(GIGACHAT, data=json.dumps(body).encode(),
                           headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
-    try:
-        with request.build_opener(request.ProxyHandler({}), NoRedirect()).open(req, timeout=600) as resp:
-            reply = json.loads(resp.read(8_000_000))
-        choice, = reply['choices']
-        if choice['finish_reason'] != 'stop':
-            raise GateError('GigaChat: ответ обрезан')
-        return choice['message']['content'], reply['usage']['prompt_tokens'], reply['usage']['completion_tokens']
-    except error.HTTPError as exc:
-        exc.close()
-        raise GateError(f'GigaChat: HTTP {exc.code}') from None
-    except (OSError, ValueError, KeyError, TypeError):
-        raise GateError('GigaChat: ошибка транспорта или ответа') from None
+    for attempt in range(3):
+        try:
+            with request.build_opener(request.ProxyHandler({}), NoRedirect()).open(req, timeout=150) as resp:
+                return stream_reply(resp, time.monotonic() + 600)
+        except error.HTTPError as exc:
+            exc.close()
+            if exc.code != 429 and exc.code < 500:
+                raise GateError(f'GigaChat: HTTP {exc.code}') from None
+            problem = f'GigaChat: HTTP {exc.code}'
+        except Unavailable as exc:
+            problem = str(exc)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, HTTPException):
+            problem = 'GigaChat: ошибка транспорта или ответа'
+        print(f'{problem}, попытка {attempt + 1}/3', flush=True)
+        if attempt < 2:
+            time.sleep(20 * (attempt + 1))
+    raise Unavailable(problem)
 
 
 def provider(model):
