@@ -23,6 +23,7 @@ import metrics
 import preview
 from github_api import GitHub, GitHubError  # noqa: E402
 
+QUICK_RETRIES = 2
 AGENT_WORKFLOW = 'fabric-agent.yml'
 MARK_HUMAN = '<!-- fabric:needs-human -->'
 DISPATCH = re.compile(r'<!-- fabric:dispatch (\d+) (\S+) -->')
@@ -206,7 +207,9 @@ class Dispatcher:
             reason, label = 'quota', 'квота провайдера, попытка не расходуется'
         else:
             last = (card.run_at or card.last_requeue) if self.cfg.delivery else card.last_requeue
-            if last and now() - last < timedelta(minutes=limits['resume_cooldown_minutes']):
+            # Первые повторы сразу: тик уже разбужен завершением запуска, а расписание GitHub опаздывает на часы.
+            quick = self.cfg.delivery and card.fail_attempts < QUICK_RETRIES
+            if not quick and last and now() - last < timedelta(minutes=limits['resume_cooldown_minutes']):
                 return
             if card.fail_attempts >= limits['max_resume_attempts']:
                 self.log(f'#{card.number}: {card.fail_attempts} возобновлений не помогли — паркинг, нужен человек')
