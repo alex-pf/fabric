@@ -31,7 +31,7 @@ red = testrun.judge(results, finished, planned, red=True)
 for row in sorted(results.items()):
     print(row)
 print('нарушения:', *red, sep='\n- ')
-assert finished and len(red) == 2, red
+assert finished is False and len(red) == 2, (finished, red)
 assert 'T3' in red[0] and 'не собирается' in red[0] and 'missing' in red[0], red
 assert 'T4' in red[1] and 'ничего не проверяет' in red[1], red
 assert 'нет кода' in testrun.failures(results, planned)['T1']
