@@ -83,6 +83,8 @@ class Models(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(design.GateError) as caught:
                 self.ask(bad)
             self.assertNotIsInstance(caught.exception, models.Unavailable)
+        with self.assertRaises(models.Filtered):
+            self.ask(self.sse(finish='content_filter'))
         with self.assertRaisesRegex(design.GateError, 'GIGACHAT_API_KEY'):
             self.ask(GIGACHAT_API_KEY='')
 

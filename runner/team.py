@@ -10,7 +10,7 @@ import re
 from design import GateError, MAX_BYTES
 from fabric_config import is_test, matches
 import metrics
-from models import Incomplete, Unavailable
+from models import Filtered, Incomplete, Unavailable
 
 GOAL = 6000   # одна задача
 PLAN = 30000  # все goal вместе: план хранится в комментарии issue, его размер ограничен
@@ -33,7 +33,9 @@ PROMPTS = {
                  'role: code для исходников, test для тестов. {"tasks":[{"role":"code","goal":"…","files":["путь"],'
                  '"context":["путь"]}]}. При round=0 нужны и code, и test: тесты закрывают каждый критерий. '
                  'При round>0 это исправления: разбери feedback и checks, найди причину и дай задачи только на неё; '
-                 'укажи точное место и правку. Не ослабляй проверки ради зелёного результата. ',
+                 'укажи точное место и правку. Не ослабляй проверки ради зелёного результата. '
+                 'Критерии и дизайн исполнитель не видит: всё нужное напиши в goal. '
+                 'Пиши о действиях игры нейтрально и технически: «объект удаляется, запускается эффект», а не о гибели, взрывах и ударах. Фильтр содержания исполнителя отклоняет такие фразы; если в failed есть отказ фильтра, перепиши goal другими словами. ',
     'implementer': 'Ты разработчик. Выполни задачу. ',
     'tester': 'Ты разработчик тестов. Напиши проверяемые автотесты по задаче. Не ослабляй существующие проверки. ',
     'coverage': 'Ты независимый ревьюер. Оцени по фактическому коду, тестам и checks, доказан ли каждый критерий, и '
@@ -169,6 +171,9 @@ def work(cfg, context, run, result):
             note = f'\n\nПрошлый ответ отклонён: {problem}. Исправь.' if problem else ''
             try:
                 doc = call(role, prompt, source + note)
+            except Filtered as exc:
+                print(f'{role}: {exc}', flush=True)
+                return None, str(exc)
             except Incomplete as exc:
                 doc, problem = None, str(exc)
             if doc is not None:
@@ -181,7 +186,7 @@ def work(cfg, context, run, result):
 
     def ask(role, validate, **details):
         request = dict(issue=context['issue'], criteria=criteria, files=files, round=state['round'],
-                       feedback=state['feedback'], checks=state.get('checks'), **details)
+                       feedback=state['feedback'], checks=state.get('checks'), failed=state.get('failed'), **details)
 
         def parse(doc):
             reply = parse_json(doc)
@@ -225,8 +230,7 @@ def work(cfg, context, run, result):
             for task in state['tasks'][state['index']:]:
                 role = 'tester' if task['role'] == 'test' else 'implementer'
                 shown = {p: files[p] for p in [*task['files'], *task['context']] if p in files}
-                source = ('Критерии приёмки:\n' + '\n'.join(f'{k}: {v}' for k, v in criteria.items())
-                          + '\n\nЗадача:\n' + task['goal'] + '\n\nФайлы задачи:\n'
+                source = ('Задача:\n' + task['goal'] + '\n\nФайлы задачи:\n'
                           + '\n'.join(p + ('' if p in files else ' (новый)') for p in task['files'])
                           + '\n\nТекущий код:\n'
                           + '\n'.join(f'=== FILE: {p} ===\n{body}\n=== END FILE ===' for p, body in shown.items()))

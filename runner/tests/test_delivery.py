@@ -223,6 +223,22 @@ class Team(unittest.TestCase):
         self.assertEqual(result['replace']['lib/a.py'], 'A\n')
         self.assertEqual(result['replace']['lib/b.py'], 'B\n')
 
+    def test_content_filter_goes_back_to_lead_without_repeats(self):
+        from models import Filtered
+        self.context['criteria'] = {'AC1': 'капсула взрывается'}
+        replies = iter([self.plan, Filtered('фильтр содержания'), *self.responses[2:]])
+        def run(model, instructions, source):
+            self.calls.append(source)
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return dict(generation=f'call_{len(self.calls):032x}', model=model, doc=reply_doc(reply))
+        result = self.team.execute(fc.parse(CONFIG), copy.deepcopy(self.context), run)
+        self.assertEqual(len(self.calls), 4)
+        self.assertIn('фильтр', result['state']['failed'][0])
+        self.assertIn('взрывается', self.calls[0])
+        self.assertNotIn('взрывается', ''.join(self.calls[1:]))
+
     def test_cut_answer_is_asked_again(self):
         from models import Incomplete
         cuts = iter([None, Incomplete('оборван')])

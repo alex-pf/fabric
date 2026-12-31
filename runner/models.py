@@ -20,6 +20,10 @@ class Unavailable(GateError):
     """Временный сбой модели: сделанное в запуске нужно сохранить и продолжить позже."""
 
 
+class Filtered(GateError):
+    """Фильтр содержания провайдера отклонил запрос. Повтор того же текста бесполезен."""
+
+
 class Incomplete(GateError):
     """Модель ответила, но не закончила: имеет смысл спросить ещё раз."""
 
@@ -87,6 +91,8 @@ def stream_reply(lines, limit):
             raise Incomplete('ответ слишком длинный')
     if finish is None or not usage:
         raise Unavailable('GigaChat: поток оборван')
+    if finish == 'content_filter':
+        raise Filtered('фильтр содержания GigaChat отклонил текст задачи')
     if finish != 'stop':
         raise Incomplete('ответ слишком длинный и оборван')
     return ''.join(parts), usage['prompt_tokens'], usage['completion_tokens']

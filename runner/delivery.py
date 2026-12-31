@@ -28,6 +28,17 @@ def checkpoint(body):
         return json.loads(line[len(PREFIX):-4])
 
 
+HARMLESS = re.compile(r'\.github/.*|docs/.*|\.fabric\.yaml|[A-Za-z_-]+\.md')
+
+
+def same_product(gh, repo, old, new):
+    """main ушёл вперёд, но на код, тесты и зависимости это не влияет: например, обновилась версия Fabric."""
+    diff = gh.rest('GET', f'/repos/{repo}/compare/{old}...{new}')
+    files = diff.get('files') or []
+    return (diff.get('status') == 'ahead' and len(files) < 300
+            and all(HARMLESS.fullmatch(name) for f in files for name in (f['filename'], f.get('previous_filename')) if name))
+
+
 def authorized(comments, bot, run):
     design.check_history(comments, bot)
     grant, state, design_id = None, {}, 0
@@ -63,8 +74,10 @@ def context(gh, repo, number, run, cfg, sha):
         raise GateError('нет ответа человека на последний вопрос')
     fingerprint = design.digest([issue.title, issue.body, issue.design])
     if state:
-        if (state['main'], state['design_id'], state['fingerprint']) != (sha, ident, fingerprint):
-            raise GateError('изменились main, дизайн или постановка')
+        if (state['design_id'], state['fingerprint']) != (ident, fingerprint):
+            raise GateError('изменились дизайн или постановка')
+        if state['main'] != sha and not same_product(gh, repo, state['main'], sha):
+            raise GateError('в main изменился код продукта')
         criteria = state['criteria']
     else:
         version, ctx, _ = design.collect(gh.rest, str(number), sha, until=ident)
@@ -75,7 +88,9 @@ def context(gh, repo, number, run, cfg, sha):
     import metrics
     used = [row['id'] for row in metrics.read(comments, agent_stage.bot_login(), number)]
     return dict(issue=dataclasses.asdict(issue), design_id=ident, criteria=criteria, state=state, used=used,
-                fingerprint=fingerprint, main=sha, base_sha=state.get('head', sha))
+                fingerprint=fingerprint, main=sha,
+                # Пока у задачи нет своих коммитов, база — текущий main.
+                base_sha=sha if state.get('head', sha) == state.get('main', sha) else state['head'])
 
 
 def publish_pr(gh, repo, issue, state):
