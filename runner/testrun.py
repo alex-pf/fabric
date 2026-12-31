@@ -55,8 +55,9 @@ def judge(results, finished, planned, *, red):
         problems.append('прогон тестов не завершился')
     files = {t['file']: t for t in planned}
     for (path, name), (outcome, error) in sorted(results.items()):
-        if path not in files and outcome == 'failed':
-            problems.append(f'{path} · {name}: существующий тест не проходит\n{error}')
+        if path not in files and outcome != 'passed':
+            what = 'пропущен' if outcome == 'skipped' else 'не проходит'
+            problems.append(f'{path} · {name}: существующий тест {what}\n{error}')
     for path, item in files.items():
         mine = {name: value for (p, name), value in results.items() if p == path}
         if not mine:

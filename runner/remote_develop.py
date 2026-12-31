@@ -181,8 +181,11 @@ def check_report(product, cfg, state):
         results, finished = testrun.parse(stream.read_text(errors='replace').splitlines(), str(product))
     except OSError:
         results, finished = {}, None
-    problems = ([f'не проходит проверка: {c}' for c in failed]
+    crashed = cfg.delivery['tests'] in failed
+    problems = ([f'не проходит проверка: {c}' for c in failed if c != cfg.delivery['tests']]
                 + testrun.judge(results, finished, state['tests'], red=red) + (state['failed'] if red else []))
+    if crashed and not red and not problems:
+        problems.append('команда тестов завершилась с ошибкой, хотя отдельные тесты прошли')
     for problem in problems:
         print('нарушение:', problem.splitlines()[0])
     print(f'тестов: {len(results)}, нарушений: {len(problems)}')

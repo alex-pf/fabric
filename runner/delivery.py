@@ -130,6 +130,6 @@ def publish_pr(gh, repo, issue, state):
     else:
         pr = gh.rest('POST', f'/repos/{repo}/pulls', dict(payload, head=branch, base='main'))
     # Новый HEAD — новая публикация стенда и новое ревью.
-    for key in ('preview_run', 'review_url'):
+    for key in ('preview_run', 'preview_main', 'review_url'):
         state.pop(key, None)
     state.update(phase='preview', pr=pr['number'])

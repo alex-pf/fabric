@@ -254,6 +254,8 @@ def product_checks(product, cfg, *, tests='', stream=None):
                 proc = subprocess.run(['bash', '-c', tests], cwd=product, env=env, stdout=output,
                                       stderr=subprocess.PIPE, text=True, errors='replace')
             print(f'tests `{tests}`: exit {proc.returncode}')
+            if proc.returncode:
+                failed.append(tests)
             log += '\n' + engine.mask(proc.stderr, os.environ)[-3000:]
         return ok, failed, log
 

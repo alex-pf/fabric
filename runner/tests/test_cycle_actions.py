@@ -189,6 +189,19 @@ class Actions(unittest.TestCase):
         self.assertIn('Closes #7', body.splitlines())
         self.assertIn('замечание', body)
 
+    def test_crashed_test_command_is_not_green(self):
+        self.tests_ready()
+        crash = 'def x(): return 1'
+        import agent_stage
+        real = agent_stage.product_checks
+        def crashed(product, cfg, **kwargs):
+            ok, failed, log = real(product, cfg, **kwargs)
+            return ok, [*failed, cfg.delivery['tests']], log
+        with patch.object(agent_stage, 'product_checks', side_effect=crashed):
+            state = self.cycle([dict(tasks=[task('lib/a.py')]), dict(write={'lib/a.py':crash})], grant='code')
+        self.assertEqual(state['phase'], 'repair')
+        self.assertIn('команда тестов завершилась с ошибкой', state['problems'][0])
+
     def test_new_fabric_version_in_main_does_not_break_the_task(self):
         self.tests_ready()
         old = self.sha

@@ -358,6 +358,10 @@ class TestRun(unittest.TestCase):
             with self.subTest(words=words):
                 self.assertIn(words, ' '.join(self.judge(*good[:i], row, *good[i+1:])))
         self.assertIn('не завершился', self.judge(*good, done=False)[0])
+        import json
+        import testrun
+        skipped = [json.dumps(dict(json.loads(l), skipped=True)) if '"testDone", "testID": 2' in l else l for l in self.stream(*good)]
+        self.assertIn('существующий тест пропущен', testrun.judge(*testrun.parse(skipped, '/p'), self.PLANNED, red=True)[0])
 
     def test_code_stage_needs_everything_green(self):
         rows = [('test/a_test.dart', 'a', 'success', ''), ('test/b_test.dart', 'b', 'success', '')]
@@ -590,6 +594,13 @@ class Timer(unittest.TestCase):
         self.move('Test Dev')
         self.tick()
         self.assertEqual(delivery.authorized(self.gh.comments[7], 'pfbot13', 555)[2:], ('test', True))
+
+    def test_failed_move_after_announcement_does_not_restart_tests(self):
+        self.test_design_then_tests_then_code_each_step_approved_by_human()
+        self.move('Test Dev')
+        posted = len(self.gh.posted)
+        self.tick()
+        self.assertEqual((self.gh.status(7), len(self.gh.dispatched), len(self.gh.posted)), ('Test Review', 1, posted))
 
     def test_moving_to_in_progress_is_not_an_approval_of_tests(self):
         self.test_design_then_tests_then_code_each_step_approved_by_human()

@@ -272,6 +272,11 @@ class Dispatcher:
         """Тесты написаны и проверены: карточка ждёт решения человека в Test Review."""
         if not self.still_in(card):
             return
+        if card.state.get('announced'):
+            # Список уже объявлен, но перенос не удался, или карточку вернули без замечаний.
+            self.move(card, TEST_REVIEW)
+            self.log(f'#{card.number}: замечаний к тестам нет — {TEST_REVIEW}')
+            return
         count = len(card.state['tests'])
         self.comment(card.number, delivery.record(dict(card.state, announced=True))
                      + f'\n\nАвтотесты готовы: {count}. Список — в описании задачи, код — в '
@@ -433,7 +438,7 @@ class Dispatcher:
                     busy = True
                     self.log(f'#{card.number}: агент работает (запуск {card.run_id})')
                 elif card.status == TEST_DEV:
-                    if card.state.get('phase') == 'tests-ready' and not card.state.get('announced'):
+                    if card.state.get('phase') == 'tests-ready' and card.state.get('run') == card.run_id and not card.commented:
                         self.tests_ready(card)
                     else:
                         if card.state.get('phase') in ('tests-ready', 'preview'):
