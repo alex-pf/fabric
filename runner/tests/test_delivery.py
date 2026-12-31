@@ -223,6 +223,19 @@ class Team(unittest.TestCase):
         self.assertEqual(result['replace']['lib/a.py'], 'A\n')
         self.assertEqual(result['replace']['lib/b.py'], 'B\n')
 
+    def test_cut_answer_is_asked_again(self):
+        from models import Incomplete
+        cuts = iter([None, Incomplete('оборван')])
+        replies = iter(self.responses)
+        def run(model, instructions, source):
+            self.calls.append(source)
+            if exc := next(cuts, None):
+                raise exc
+            return dict(generation=f'call_{len(self.calls):032x}', model=model, doc=reply_doc(next(replies)))
+        result = self.team.execute(fc.parse(CONFIG), copy.deepcopy(self.context), run)
+        self.assertEqual((result['state']['phase'], len(self.calls)), ('check', 5))
+        self.assertIn('оборван', self.calls[2])
+
     def test_failed_developer_does_not_lose_the_run(self):
         result = self.step([self.plan, 'x', 'x', 'x', *self.responses[2:]])
         self.assertNotIn('lib/a.py', result['replace'])
