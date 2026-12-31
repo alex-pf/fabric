@@ -37,7 +37,7 @@ class G1(unittest.TestCase):
         self.gh.say(7, 'pfbot13', '<!-- fabric:dispatch 555 2026-02-01T10:00:00Z -->\n<!-- fabric:grant 1001 -->')
         self.state = dict(phase='preview', run=555, main=MAIN, head=HEAD, pr=8, reason='готово',
                           design_id=1001, fingerprint=design.digest(['Task', 'AC', self.doc]),
-                          checks=dict(ok=True, head=HEAD), coverage=dict(covered=True))
+                          checks=dict(ok=True, head=HEAD), tests=[dict(id='T1', ac='AC1', name='x', red=True, file='test/issue_7/x_test.dart')])
         self.gh.say(7, 'pfbot13', delivery.record(self.state))
         self.pr = dict(number=8, state='open', user=dict(login='pfbot13'), base=dict(ref='main', sha=MAIN),
                        head=dict(sha=HEAD, ref='feature/7-delivery', repo=dict(full_name=REPO)))

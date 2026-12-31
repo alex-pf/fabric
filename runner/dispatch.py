@@ -21,6 +21,7 @@ import delivery
 import design
 import metrics
 import preview
+import team
 from github_api import GitHub, GitHubError  # noqa: E402
 
 QUICK_RETRIES = 2
@@ -30,6 +31,7 @@ DISPATCH = re.compile(r'<!-- fabric:dispatch (\d+) (\S+) -->')
 REQUEUE = re.compile(r'<!-- fabric:requeue (\S+) (fail|quota) -->')
 QUOTA = re.compile(r'<!-- fabric:quota-until (\S+) -->')
 DESIGN, DESIGN_REVIEW, DESIGN_APPROVED = 'Design', 'Design Review', 'Design Approved'
+TEST_DEV, TEST_REVIEW = 'Test Dev', 'Test Review'
 DESIGN_PREFIX = '<!-- fabric:design:v'
 ACTIVE = {'queued', 'in_progress', 'waiting', 'requested', 'pending'}
 DISPATCH_GRACE = timedelta(minutes=10)  # запуск, ещё не видимый в API, считаем живым
@@ -71,6 +73,9 @@ class Card:
     design_ready: bool = False
     design_body: str = ''
     grant_id: int = 0
+    grant_stage: str = ''          # этап последнего запуска: test или code
+    grant_restart: bool = False    # последний запуск выполнял возврат человека
+    commented: bool = False        # человек ответил после последней контрольной точки
 
     @property
     def waiting_human(self) -> bool:
@@ -84,13 +89,14 @@ def read_card(item: dict, comments: list, bot: str, humans: set) -> Card:
         login, body = c['user']['login'], c['body'].strip()
         if login == bot:
             if saved := delivery.checkpoint(body):
-                card.state = saved
+                card.state, card.commented = saved, False
             if body.startswith(MARK_HUMAN):
                 card.question_id, card.answered = c['id'], False
                 card.fail_attempts, card.last_requeue = 0, None
             elif m := DISPATCH.match(body):
                 grant = delivery.GRANT.match(body)
                 card.grant_id = int(grant[2]) if grant else 0
+                card.grant_stage, card.grant_restart = (grant[3] or 'code', bool(grant[4])) if grant else ('', False)
                 card.run_id, card.run_at, card.quota_after_run = int(m[1]), parse_ts(m[2]), False
             elif m := REQUEUE.match(body):
                 card.last_requeue = parse_ts(m[1])
@@ -101,8 +107,9 @@ def read_card(item: dict, comments: list, bot: str, humans: set) -> Card:
                 card.design_body = c['body']
                 card.design_ready = bool(delivery.DESIGN.match(body) and body.endswith('\nСтатус: готово'))
                 card.design_id, card.design_url = c['id'], c.get('html_url') or ''
-        elif login in humans and body and card.question_id:
-            card.answered = True
+        elif login in humans and body:
+            card.commented = True
+            card.answered = card.answered or bool(card.question_id)
     return card
 
 
@@ -163,7 +170,7 @@ class Dispatcher:
         return (issue['state'] == 'open' and 'pull_request' not in issue
                 and issue['node_id'] == card.item['content']['id']
                 and (issue.get('user') or {}).get('login') in self.cfg.trusted_authors
-                and design.digest([issue['title'], issue.get('body') or '', card.design_body]) == state.get('fingerprint'))
+                and design.digest([issue['title'], design.statement(issue.get('body')), card.design_body]) == state.get('fingerprint'))
 
     def still_in(self, card):
         return board.issue_item(self.gh, self.cfg.board, card.item['content']['id']) == (card.item['id'], card.status)
@@ -261,6 +268,23 @@ class Dispatcher:
                          f'Карточка остаётся в {DESIGN}. Уточните задачу комментарием в issue — '
                          'следующий тик запустит Design заново.')
 
+    def tests_ready(self, card: Card) -> None:
+        """Тесты написаны и проверены: карточка ждёт решения человека в Test Review."""
+        if not self.still_in(card):
+            return
+        if card.state.get('announced'):
+            # Список уже объявлен, но перенос не удался, или карточку вернули без замечаний.
+            self.move(card, TEST_REVIEW)
+            self.log(f'#{card.number}: замечаний к тестам нет — {TEST_REVIEW}')
+            return
+        count = len(card.state['tests'])
+        self.comment(card.number, delivery.record(dict(card.state, announced=True))
+                     + f'\n\nАвтотесты готовы: {count}. Список — в описании задачи, код — в '
+                     f'[ветке](https://github.com/{self.repo}/tree/feature/{card.number}-delivery/test/issue_{card.number}). '
+                     f'Одобрить — перенести в {DESIGN_APPROVED}, начнётся разработка. Доработать — комментарий и перенос в {TEST_DEV}.')
+        self.move(card, TEST_REVIEW)
+        self.log(f'#{card.number}: автотесты готовы — {TEST_REVIEW}')
+
     def review_notice(self, card: Card) -> None:
         """Уведомление «дизайн ждёт ревью»; повторы отсекает сам транспорт по ID дизайна."""
         if self.review is None or self.dry_run:
@@ -274,12 +298,17 @@ class Dispatcher:
         except Exception as exc:  # noqa: BLE001 — уведомление не обязательно, повторим на следующем тике
             self.log(f'#{card.number}: уведомление о ревью дизайна не отправлено ({type(exc).__name__})')
 
-    def start(self, card: Card) -> bool:
-        """Запуск агента по задаче. True — запуск состоялся."""
+    def start(self, card: Card, *, restart: bool = False) -> bool:
+        """Запуск агента по задаче. True — запуск состоялся. `restart` — человек вернул готовый этап."""
+        testing = card.status == TEST_DEV
+        column = TEST_DEV if testing else 'In Progress'
         if 'develop' not in self.cfg.stages:
             return False
         if self.cfg.delivery and (not card.design_ready or card.state.get('design_id', card.design_id) != card.design_id):
             self.log(f'#{card.number}: нет подтверждённого дизайна для разработки')
+            return False
+        if self.cfg.delivery and card.status == DESIGN_APPROVED and card.state.get('phase') != 'tests-ready':
+            self.log(f'#{card.number}: разработка ждёт готовых автотестов')
             return False
         if self.gated and not self.still_in(card):
             return False
@@ -290,15 +319,22 @@ class Dispatcher:
                          f'Карточка возвращена в {DESIGN}: новая версия снова придёт на одобрение.')
             self.move(card, DESIGN)
             return False
-        if self.cfg.delivery and card.status == 'In Progress' and (
+        fresh_tests = testing and not card.run_id  # человек только что одобрил дизайн
+        if self.cfg.delivery and card.run_id and card.state and card.state.get('run') != card.run_id:
+            # Прошлый запуск не оставил контрольной точки: повторяем его же, с лимитом попыток.
+            restart = False
+            repeat = card.grant_restart and card.grant_stage == ('test' if testing else 'code')
+        else:
+            repeat = restart
+        if self.cfg.delivery and card.status in (TEST_DEV, 'In Progress') and not restart and not fresh_tests and (
                 card.state.get('run') != card.run_id or card.state.get('phase') == 'accepted'):
             if not card.run_id or card.grant_id != card.design_id or not self.requeue(card):
                 return False
         if self.dry_run:
-            self.log(f'dry-run: #{card.number} → In Progress, запуск {AGENT_WORKFLOW}')
+            self.log(f'dry-run: #{card.number} → {column}, запуск {AGENT_WORKFLOW}')
             return True
-        if card.status != 'In Progress':
-            self.move(card, 'In Progress')
+        if card.status != column:
+            self.move(card, column)
         try:
             result = self.gh.rest('POST', f'/repos/{self.repo}/actions/workflows/{AGENT_WORKFLOW}/dispatches',
                                   {'ref': 'main', 'inputs': {'issue': str(card.number)}, 'return_run_details': True})
@@ -312,9 +348,10 @@ class Dispatcher:
             self.comment(card.number, f'{MARK_HUMAN}\nGitHub не подтвердил ID запуска. Проверьте Actions '
                          'и верните карточку в Design Approved после завершения запуска.')
             return True
-        grant = f'<!-- fabric:grant {card.design_id} -->\n' if self.gated else ''
+        stage = f' {"test" if testing else "code"}{" restart" if repeat else ""}' if self.cfg.delivery else ''
+        grant = f'<!-- fabric:grant {card.design_id}{stage} -->\n' if self.gated else ''
         self.comment(card.number, f'<!-- fabric:dispatch {run_id} {iso(now())} -->\n{grant}'
-                     f'Fabric: задача передана агенту `{self.cfg.engine.name}/{self.cfg.engine.model}`'
+                     f'Fabric: {"автотесты переданы" if testing else "задача передана"} агенту `{self.cfg.engine.name}/{self.cfg.engine.model}`'
                      + (f', [запуск](https://github.com/{self.repo}/actions/runs/{run_id}).' if run_id else '.'))
         self.log(f'#{card.number}: запуск агента {run_id or "(id не вернулся)"}')
         return True
@@ -342,6 +379,8 @@ class Dispatcher:
         watched = {'todo', 'in progress'}
         if self.gated:
             watched |= {DESIGN.lower(), DESIGN_REVIEW.lower(), DESIGN_APPROVED.lower()}
+        if self.cfg.delivery:
+            watched |= {TEST_DEV.lower()}
         cards = []
         for item in items:
             watched_item = board.status_of(item).lower() in watched and item['content'].get('state') != 'CLOSED'
@@ -357,7 +396,10 @@ class Dispatcher:
                     errors += 1
                     self.log(f'#{item["content"]["number"]}: не прочитана история issue ({type(exc).__name__})')
 
-        busy, resume = False, []
+        busy, resume, returned = False, [], set()
+        # Начатые и не слитые задачи. Карточка в Test Dev без запуска ещё только ждёт очереди.
+        waiting = {c.number for c in cards if c.status == TEST_DEV and not c.run_id}
+        started = self.ahead(items) - waiting if self.cfg.delivery else set()
         for card in cards:
             if card.waiting_human:
                 self.log(f'#{card.number}: ждёт ответа человека')
@@ -375,15 +417,44 @@ class Dispatcher:
                     errors += 1
                     self.log(f'#{card.number}: {card.status} — ошибка {type(exc).__name__}: {exc}')
                 continue
-            if card.status != 'In Progress':
+            if self.cfg.delivery and card.status == DESIGN_APPROVED and card.design_ready and card.state.get('phase') != 'tests-ready':
+                if started - {card.number} or not self.still_in(card):
+                    continue
+                # Дизайн одобрен привычной колонкой, но тестов ещё нет: сначала они.
+                self.log(f'#{card.number}: дизайн одобрен, тестов ещё нет — {TEST_DEV}')
+                try:
+                    self.move(card, TEST_DEV)
+                    if not self.dry_run:
+                        card.status = card.item['fieldValueByName']['name'] = TEST_DEV
+                except Exception as exc:  # noqa: BLE001
+                    errors += 1
+                    self.log(f'#{card.number}: перенос не удался ({type(exc).__name__})')
+                    continue
+            if card.status not in ('In Progress', TEST_DEV):
                 continue
             try:
                 run = self.last_run(card)
                 if run.get('status') in ACTIVE:
                     busy = True
                     self.log(f'#{card.number}: агент работает (запуск {card.run_id})')
+                elif card.status == TEST_DEV:
+                    if card.state.get('phase') == 'tests-ready' and card.state.get('run') == card.run_id and not card.commented:
+                        self.tests_ready(card)
+                    else:
+                        if card.state.get('phase') in ('tests-ready', 'preview'):
+                            returned.add(card.number)
+                        resume.append(card)
+                elif self.cfg.delivery and card.state.get('phase') in team.TEST_PHASES and card.grant_stage != 'code':
+                    # Начать разработку может только перенос в Design Approved: это одобрение тестов.
+                    back = TEST_REVIEW if card.state.get('announced') else TEST_DEV
+                    self.log(f'#{card.number}: автотесты не одобрены — возврат в {back}')
+                    self.move(card, back)
                 elif self.cfg.delivery:
-                    if card.state.get('phase') == 'preview':
+                    if card.state.get('phase') == 'preview' and card.state.get('review_url') and card.commented:
+                        self.log(f'#{card.number}: человек вернул задачу с замечаниями — доработка')
+                        returned.add(card.number)
+                        resume.append(card)
+                    elif card.state.get('phase') == 'preview':
                         if not self.current_candidate(card):
                             self.log(f'#{card.number}: изменились условия приёмки')
                             continue
@@ -408,7 +479,7 @@ class Dispatcher:
                     self.requeue(card)
             except Exception as exc:  # noqa: BLE001
                 errors += 1
-                self.log(f'#{card.number}: In Progress — ошибка {type(exc).__name__}: {exc}')
+                self.log(f'#{card.number}: {card.status} — ошибка {type(exc).__name__}: {exc}')
 
         pause = max((c.quota_until for c in cards if c.quota_until), default=None)
         paused = bool(pause and pause > now())
@@ -418,7 +489,7 @@ class Dispatcher:
         todo = resume + [c for c in cards if c.status.lower() == queue.lower() and not c.waiting_human]
         if self.cfg.delivery and (ahead := self.ahead(items)):
             # База всех задач — один SHA main: параллельная разработка устарела бы после первого слияния.
-            todo = [c for c in todo if c.number in ahead]
+            todo = [c for c in todo if c.state or not started - {c.number}]
             self.log('в работе или на приёмке: ' + ', '.join(f'#{n}' for n in sorted(ahead)) + ' — остальные ждут')
         if not todo:
             self.log(f'{queue} пуст — тик без запусков агента')
@@ -429,7 +500,7 @@ class Dispatcher:
         else:
             for card in todo:
                 try:
-                    if self.start(card):
+                    if self.start(card, restart=card.number in returned):
                         break
                 except Exception as exc:  # noqa: BLE001
                     errors += 1
@@ -439,9 +510,9 @@ class Dispatcher:
 
     @staticmethod
     def ahead(items: list) -> set:
-        """Открытые задачи от начала разработки до слияния."""
+        """Открытые задачи от начала тестов до слияния."""
         return {it['content']['number'] for it in items if it['content'].get('state') != 'CLOSED'
-                and board.status_of(it).lower() in ('in progress', 'need review', 'in review', 'approved')}
+                and board.status_of(it).lower() in ('test dev', 'test review', 'in progress', 'need review', 'in review', 'approved')}
 
     def start_design(self, cards: list, paused: bool) -> int:
         """Todo → Design: одна задача за раз, пока предыдущий Design не готов или не ждёт человека."""

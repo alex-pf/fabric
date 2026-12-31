@@ -76,9 +76,16 @@ def target(number, pr, sha):
     return dict(version=1, issue=number, pr=pr, sha=sha, url=f'{origin}/pr/{pr}/{sha}/')
 
 
+def same_base(gh, repo, old, new):
+    import delivery
+    return old == new or delivery.same_product(gh, repo, old, new)
+
+
 def publish(gh, state, expected, save):
-    if gh.rest('GET', design.BASE + '/git/ref/heads/main')['object']['sha'] != state['main']:
+    main = gh.rest('GET', design.BASE + '/git/ref/heads/main')['object']['sha']
+    if not same_base(gh, design.REPO, state['main'], main):
         return
+    state = dict(state, preview_main=main)
     # Потеря ответа после POST не должна привести к повторной публикации на каждом тике.
     save(dict(state, preview_run=0))
     inputs = {k: str(expected[k]) for k in ('issue', 'pr', 'sha')}
@@ -109,7 +116,7 @@ def verified(gh, state, expected):
     if not (type(run['id']) is int and run['id'] == rid and type(attempt) is int and attempt > 0
             and run['repository']['full_name'] == run['head_repository']['full_name'] == design.REPO
             and run['event'] == 'workflow_dispatch' and run['path'] == WORKFLOW
-            and run['head_branch'] == 'main' and run['head_sha'] == state['main']
+            and run['head_branch'] == 'main' and run['head_sha'] == state.get('preview_main', state['main'])
             and run['status'] == 'completed' and run['conclusion'] == 'success'):
         return False
     raw = design.artifact_file(gh.rest, rid, f'receipt-{rid}-{attempt}', 'receipt.json')
@@ -136,15 +143,15 @@ def current_pr(gh, repo, number, state, bot):
     head = pr['head']
     return (pr.get('number') == state['pr']
             and pr['state'] == 'open' and pr['user']['login'] == bot and pr['base']['ref'] == 'main'
-            and (repo != design.REPO or pr['base']['sha'] == state['main'])
+            and (repo != design.REPO or same_base(gh, repo, state['main'], pr['base']['sha']))
             and head['ref'] == f'feature/{number}-delivery' and head['sha'] == state['head']
             and (head['repo'] or {}).get('full_name') == repo)
 
 
 def ready(gh, repo, cfg, number, state, bot, *, save=None):
     """Только In Progress может передать save и инициировать публикацию. При merge только чтение."""
-    checks, coverage = state.get('checks', {}), state.get('coverage', {})
-    if (state.get('phase') != 'preview' or not state.get('reason') or coverage.get('covered') is not True
+    checks = state.get('checks') or {}
+    if (state.get('phase') != 'preview' or not state.get('reason') or not state.get('tests')
             or checks.get('ok') is not True or checks.get('head') != state.get('head')
             or type(state.get('pr')) is not int or state['pr'] <= 0):
         return None

@@ -57,7 +57,7 @@ class FakeGitHub:
             state = 'OPEN' if self.pr_open else 'CLOSED'
             return {'node': {'timelineItems': {'nodes': [{'source': dict(self.linked, state=state)}]}}}
         if query is board.FIELD_QUERY:
-            names = ['Todo', 'Design', 'Design Review', 'Design Approved', 'In Progress', 'need review',
+            names = ['Todo', 'Design', 'Design Review', 'Test Dev', 'Test Review', 'Design Approved', 'In Progress', 'need review',
                      'Approved', 'Done']
             return {'node': {'field': {'id': 'F', 'options': [{'id': n, 'name': n} for n in names]}}}
         if query is board.MOVE:

@@ -31,6 +31,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import board  # noqa: E402
+import design as design_gate  # noqa: E402
 import engine  # noqa: E402
 import fabric_config  # noqa: E402
 from github_api import GitHub  # noqa: E402
@@ -135,7 +136,7 @@ def issue_context(gh, repo: str, number: int, cfg, *, comments=None) -> IssueCon
     if gated_run:
         import delivery
         try:
-            ident, _ = delivery.authorized(comments, bot, int(env('GITHUB_RUN_ID')))
+            ident, *_ = delivery.authorized(comments, bot, int(env('GITHUB_RUN_ID')))
         except delivery.GateError as exc:
             raise StageError(str(exc)) from None
         if (env('GITHUB_RUN_ATTEMPT') != '1' or ident != design['id']
@@ -157,7 +158,7 @@ def issue_context(gh, repo: str, number: int, cfg, *, comments=None) -> IssueCon
                 answer.append(text)
     if gated_run and question and not answer:
         raise StageError('нужен ответ человека')
-    return IssueContext(number=number, title=issue['title'], body=issue.get('body') or '',
+    return IssueContext(number=number, title=issue['title'], body=design_gate.statement(issue.get('body')),
                         node_id=issue['node_id'], design_url=design['html_url'] if design else '',
                         design=design['body'] if design else '', discussion=discussion,
                         question=question, answer='\n\n'.join(answer))
@@ -230,8 +231,11 @@ def product_env(home):
             'LANG': 'C.UTF-8', 'FABRIC_TOOLS': str(home / 'fabric-tools')}
 
 
-def product_checks(product, cfg):
-    """Только на VM без Environment. Файл путей локален и не влияет на следующие шаги Actions."""
+def product_checks(product, cfg, *, tests='', stream=None):
+    """Только на VM без Environment. Файл путей локален и не влияет на следующие шаги Actions.
+
+    `tests` печатает результаты в stdout: они идут в `stream`, а исход оценивает testrun.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
         env = product_env(home)
@@ -244,7 +248,16 @@ def product_checks(product, cfg):
             if not ok:
                 return False, ['setup'], log
             env['PATH'] = os.pathsep.join([*reversed(paths.read_text().splitlines()), env['PATH']])
-        return run_checks(product, cfg.checks, environ=env)
+        ok, failed, log = run_checks(product, cfg.checks, environ=env)
+        if tests:
+            with open(stream, 'w') as output:
+                proc = subprocess.run(['bash', '-c', tests], cwd=product, env=env, stdout=output,
+                                      stderr=subprocess.PIPE, text=True, errors='replace')
+            print(f'tests `{tests}`: exit {proc.returncode}')
+            if proc.returncode:
+                failed.append(tests)
+            log += '\n' + engine.mask(proc.stderr, os.environ)[-3000:]
+        return ok, failed, log
 
 
 def run_checks(product: Path, checks, *, environ=None) -> tuple[bool, list, str]:

@@ -20,7 +20,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINES = ROOT / 'engines'
-STAGES = ('design', 'develop')
+STAGES = ('design', 'test', 'develop')
 LIMIT_DEFAULTS = {
     'timeout_minutes': 60,
     'fix_rounds': 2,
@@ -119,11 +119,11 @@ def _texts(value, where: str, *, allow_empty: bool, pattern: re.Pattern | None =
 
 def delivery_config(raw, engine, stages):
     urls = {'preview_url', 'health_url'}
-    cfg = _mapping(raw, 'delivery', set(), urls | {'max_tasks', 'visual_labels', 'prices'})
+    cfg = _mapping(raw, 'delivery', set(), urls | {'max_tasks', 'visual_labels', 'prices', 'tests'})
     if urls & cfg.keys() and not urls <= cfg.keys():
         raise ConfigError('delivery: для внешнего стенда нужны оба URL')
-    if engine.name not in REMOTE or stages != STAGES:
-        raise ConfigError('delivery: нужны models или hermes-api и stages: [design, develop]')
+    if engine.name != 'models' or stages != STAGES:
+        raise ConfigError('delivery: нужны engine.name: models и stages: [design, test, develop]')
     if len({is_test(p) for p in engine.files}) != 2:
         raise ConfigError('delivery: нужны и исходники, и тесты в engine.files')
     result = {}
@@ -133,6 +133,8 @@ def delivery_config(raw, engine, stages):
         if not HTTPS.fullmatch(expanded) or not re.match(r'https://[A-Za-z0-9.-]+\.[a-zA-Z]{2,}(?:/|$)', expanded):
             raise ConfigError('delivery.' + key + ': нужен публичный HTTPS URL без параметров')
         result[key] = value
+    # Команда печатает поток `flutter test --reporter json`; тесты не повторяются в checks.
+    result['tests'] = _text(cfg.get('tests'), 'delivery.tests')
     limit = cfg.get('max_tasks', 4)
     if type(limit) is not int or not 1 <= limit <= 12:
         raise ConfigError('delivery.max_tasks: целое от 1 до 12')
@@ -179,6 +181,8 @@ def parse(data, engines_dir: Path = ENGINES) -> Config:
     stages = _texts(top['stages'], 'stages', allow_empty=False)
     if unknown := [s for s in stages if s not in STAGES]:
         raise ConfigError(f'stages: неизвестные этапы: {", ".join(unknown)}; доступны: {", ".join(STAGES)}')
+    if 'test' in stages and 'delivery' not in top:
+        raise ConfigError('stages: этап test работает только вместе с delivery')
     limits = dict(LIMIT_DEFAULTS)
     raw_limits = _mapping(top.get('limits', {}), 'limits', set(), set(LIMIT_DEFAULTS))
     for key, value in raw_limits.items():
