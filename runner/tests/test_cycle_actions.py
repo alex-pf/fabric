@@ -13,8 +13,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import delivery
 import design
 import remote_develop as dev
-from test_delivery import CONFIG, reply_doc, task
+from test_delivery import CONFIG, reply_doc, spec, task
 import test_design
+
+
+# Печатает поток в формате `flutter test --reporter json`: по файлу на запуск unittest.
+RUNNER = '''import json, pathlib, subprocess, sys
+say = lambda **event: print(json.dumps(event))
+failed = False
+for i, path in enumerate(sorted(pathlib.Path('tests').rglob('*_test.py'))):
+    say(type='suite', suite=dict(id=i, path=str(path.resolve())))
+    done = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, env={'PYTHONPATH': '.', 'PATH': '/usr/bin:/bin'})
+    broken = 'SyntaxError' in done.stderr or 'ImportError' in done.stderr or 'ModuleNotFoundError' in done.stderr
+    say(type='testStart', test=dict(id=i, suiteID=i, name=f'loading {path.resolve()}' if broken else path.stem))
+    if done.returncode:
+        failed = True
+        say(type='error', testID=i, error=done.stderr[-500:])
+    say(type='testDone', testID=i, result='error' if done.returncode else 'success', hidden=False, skipped=False)
+say(type='done', success=not failed)
+sys.exit(failed)
+'''
+TEST = """import unittest
+from lib.a import x
+class T(unittest.TestCase):
+    def test_x(self): self.assertEqual(x(), 1)
+unittest.main()"""
+STUB = 'def x(): raise NotImplementedError'
+FILE = 'tests/issue_7/x_test.py'
 
 
 class Actions(unittest.TestCase):
@@ -28,8 +53,10 @@ class Actions(unittest.TestCase):
         for path in CONFIG['engine']['files']:
             (seed/path).parent.mkdir(exist_ok=True)
             (seed/path).write_text('pass\n')
-        check = "python3 -m unittest discover -s tests"
-        (seed/'.fabric.yaml').write_text(yaml.safe_dump(dict(CONFIG, checks=[check])))
+        (seed/'run_tests.py').write_text(RUNNER)
+        (seed/'tests/test_a.py').rename(seed/'tests/old_test.py')
+        engine = dict(CONFIG['engine'], files=['lib/**', 'tests/**'])
+        (seed/'.fabric.yaml').write_text(yaml.safe_dump(dict(CONFIG, engine=engine, checks=['test -f lib/a.py'])))
         self.git(seed, 'add', '.')
         self.git(seed, '-c','user.name=test','-c','user.email=test@example.org','commit','-m','seed')
         self.git(seed, 'push', 'origin', 'main')
@@ -39,8 +66,8 @@ class Actions(unittest.TestCase):
         self.comments, self.prs, self.calls = [], [], []
         self.say('pfbot13', '<!-- fabric:design:v3 ' + 'c'*64 + ' -->\n**Design**\n\n'+test_design.Validate().doc())
         self.run_id = 100
-        self.plan = dict(tasks=[task('code', 'A', 'lib/a.py'), task('code', 'B', 'lib/b.py'),
-                                task('test', 'T', 'tests/test_a.py', context=['lib/a.py'])])
+        self.plan = dict(stubs=[task('lib/a.py')], updates=[], tests=[spec('T1', FILE, 'lib/a.py')])
+        self.column = 'Test Dev'
 
     @staticmethod
     def git(cwd, *args):
@@ -58,7 +85,7 @@ class Actions(unittest.TestCase):
 
     def graphql(self, query, variables):
         return {'node': {'items': {'totalCount': 1, 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [
-            {'id': 'item', 'content': {'id': 'I7', 'repository': {'name': 'g1'}}, 'fieldValueByName': {'name': 'In Progress'}}]}}}
+            {'id': 'item', 'content': {'id': 'I7', 'repository': {'name': 'g1'}}, 'fieldValueByName': {'name': self.column}}]}}}
 
     def rest(self, method, path, payload=None):
         if path.endswith('/alex-pf/g1'):
@@ -66,6 +93,8 @@ class Actions(unittest.TestCase):
         if path.endswith('/git/ref/heads/main'):
             return {'object': {'sha': self.sha}}
         if path.endswith('/issues/7'):
+            if method == 'PATCH':
+                self.issue.update(payload)
             return self.issue
         if path.endswith('/comments'):
             self.say('pfbot13', payload['body'])
@@ -75,13 +104,15 @@ class Actions(unittest.TestCase):
         if path.endswith('/pulls'):
             self.prs.append(dict(number=15, **payload))
             return self.prs[-1]
+        if '/compare/' in path:
+            return dict(status='ahead', files=[dict(filename=f) for f in self.changed])
         raise AssertionError(path)
 
-    def cycle(self, responses, *, grant=True):
+    def cycle(self, responses, *, grant='test'):
         self.run_id += 1
         rid = str(self.run_id)
         if grant:
-            self.say('pfbot13', f'<!-- fabric:dispatch {rid} 2026-03-01T12:00:00Z -->\n<!-- fabric:grant 1 -->')
+            self.say('pfbot13', f'<!-- fabric:dispatch {rid} 2026-03-01T12:00:00Z -->\n<!-- fabric:grant 1 {grant} -->')
         replies = iter(responses)
         def run(model, instructions, source):
             self.calls.append(source)
@@ -111,50 +142,85 @@ class Actions(unittest.TestCase):
             self.assertEqual(dev.command('publish', self.clone('publish'+rid)), 0)
             return delivery.checkpoint(self.comments[-1]['body'])
 
-    def test_real_red_green_then_lead_and_preview(self):
-        first = self.cycle([dict(question='Какой B?')])
-        self.assertEqual(first['phase'], 'plan')
+    def red(self):
+        return self.cycle([self.plan, dict(write={'lib/a.py':STUB}), dict(write={FILE:TEST})])
+
+    def tests_ready(self):
+        self.red()
+        state = self.cycle([dict(covered=True, evidence={'AC1':'T1'})])
+        self.column = 'In Progress'
+        return state
+
+    def test_red_tests_then_code_until_green(self):
+        first = self.cycle([dict(question='Какой x?')])
+        self.assertEqual(first['phase'], 'test-plan')
         self.assertTrue(self.comments[-1]['body'].startswith('<!-- fabric:needs-human -->'))
         self.say('stranger', 'spoof')
         with self.assertRaises(design.GateError):
             self.cycle([])
-        self.say('editor', 'B=2')
-        test = 'import unittest\nfrom lib.a import x\nclass Test(unittest.TestCase):\n def test_x(self): self.assertEqual(x,1)'
-        red = self.cycle([self.plan, dict(write={'lib/a.py':'x=0'}), dict(write={'lib/b.py':'b=2'}),
-                          dict(write={'tests/test_a.py':test})])
-        self.assertEqual(red['phase'], 'repair')
-        self.assertIn('B=2', self.calls[1])
+        self.say('editor', 'x=1')
+        useless = self.cycle([self.plan, dict(write={'lib/a.py':'def x(): return 1'}), dict(write={FILE:TEST})])
+        self.assertEqual(useless['phase'], 'test-repair')
+        self.assertIn('ничего не проверяет', useless['problems'][0])
+        self.assertIn('x=1', self.calls[1])
         self.assertNotIn('spoof', self.calls[1])
-        green = self.cycle([dict(tasks=[task('code', 'x', 'lib/a.py')]), dict(write={'lib/a.py':'x=1'})])
-        self.assertEqual(green['phase'], 'coverage')
+        red = self.cycle([dict(self.plan, tests=[], stubs=[task('lib/a.py')]), dict(write={'lib/a.py':STUB})])
+        self.assertEqual(red['phase'], 'test-review')
+        self.assertIn('NotImplementedError', red['failures']['T1'])
+        ready = self.cycle([dict(covered=True, evidence={'AC1':'T1'})])
+        self.assertEqual(ready['phase'], 'tests-ready')
+        self.assertIn('- [ ] **T1** · AC1 · проверка T1 — `tests/issue_7/x_test.py`', self.issue['body'])
         self.assertEqual(self.prs, [])
-        self.assertIn('AssertionError', self.calls[-2])
-        ready = self.cycle([dict(covered=True, evidence={'AC1':'test_x'}), dict(accept=True, reason='верно')])
-        self.assertEqual(ready['phase'], 'preview')
-        self.assertEqual(ready['head'], green['head'])
-        self.assertEqual(self.git(self.origin,'rev-parse','feature/7-delivery'), green['head'])
-        self.assertEqual(self.git(self.origin,'rev-parse',green['head']+'^'), red['head'])
-        self.assertEqual(len(self.prs), 1)
-        self.assertIn('test_x', self.prs[0]['body'])
-        self.assertIn('Closes #7', self.prs[0]['body'].splitlines())
+        with self.assertRaises(design.GateError):
+            self.cycle([dict(tasks=[task('lib/a.py')]), dict(write={'lib/a.py':'def x(): return 2'})], grant='code')
+        self.column = 'In Progress'
+        wrong = self.cycle([dict(tasks=[task('lib/a.py')]), dict(write={'lib/a.py':'def x(): return 2'})], grant='code')
+        self.assertEqual(wrong['phase'], 'repair')
+        self.assertIn('T1', wrong['problems'][0])
+        green = self.cycle([dict(tasks=[task('lib/a.py')]), dict(write={'lib/a.py':'def x(): return 1'})], grant='code')
+        self.assertEqual(green['phase'], 'review')
+        done = self.cycle([dict(summary='готово', notes=['замечание'])], grant='code')
+        self.assertEqual((done['phase'], done['head']), ('preview', green['head']))
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'feature/7-delivery'), green['head'])
+        self.assertIn('- [x] **T1**', self.issue['body'])
+        self.assertTrue(self.issue['body'].startswith('## Критерии приёмки\n- работает'))
+        self.assertEqual(self.issue['body'].count('## Автотесты'), 1)
+        body = self.prs[0]['body']
+        self.assertIn('Closes #7', body.splitlines())
+        self.assertIn('замечание', body)
+
+    def test_new_fabric_version_in_main_does_not_break_the_task(self):
+        self.tests_ready()
+        old = self.sha
+        seed = self.clone('bump')
+        (seed/'other.yml').write_text('x')
+        self.git(seed, 'add', '.')
+        self.git(seed, '-c','user.name=t','-c','user.email=t@example.org','commit','-m','bump')
+        self.git(seed, 'push', 'origin', 'main')
+        self.sha = self.git(seed, 'rev-parse', 'HEAD')
+        self.changed = ['lib/a.py']
+        with self.assertRaisesRegex(design.GateError, 'код продукта'):
+            self.cycle([], grant='code')
+        self.changed = ['other.yml']
+        state = self.cycle([dict(tasks=[task('lib/a.py')]), dict(write={'lib/a.py':'def x(): return 1'})], grant='code')
+        self.assertEqual((state['phase'], state['main']), ('review', self.sha))
+        self.assertNotEqual(old, self.sha)
 
     def test_manual_run_and_untrusted_author_cannot_spend(self):
         with self.assertRaises(design.GateError):
-            self.cycle([], grant=False)
+            self.cycle([], grant=None)
         self.issue['user']['login'] = 'stranger'
         with self.assertRaises(design.GateError):
             self.cycle([])
         self.assertFalse(self.calls)
 
     def test_pr_transport_failure_does_not_repeat_paid_review(self):
-        test = 'import unittest\nfrom lib.a import x\nclass Test(unittest.TestCase):\n def test_x(self): self.assertEqual(x,1)\n'
-        state = self.cycle([self.plan, dict(write={'lib/a.py':'x=1'}), dict(write={'lib/b.py':'b=2'}),
-                            dict(write={'tests/test_a.py':test})])
-        self.assertEqual(state['phase'], 'coverage')
+        self.tests_ready()
+        self.cycle([dict(tasks=[task('lib/a.py')]), dict(write={'lib/a.py':'def x(): return 1'})], grant='code')
         with patch.object(delivery, 'publish_pr', side_effect=TimeoutError), self.assertRaises(TimeoutError):
-            self.cycle([dict(covered=True, evidence={'AC1':'test_x'}), dict(accept=True, reason='ok')])
+            self.cycle([dict(summary='ok', notes=[])], grant='code')
         calls = len(self.calls)
-        self.assertEqual(self.cycle([])['phase'], 'preview')
+        self.assertEqual(self.cycle([], grant='code')['phase'], 'preview')
         self.assertEqual(len(self.calls), calls)
         self.assertEqual(len(self.prs), 1)
 

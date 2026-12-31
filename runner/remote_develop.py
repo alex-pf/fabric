@@ -17,6 +17,7 @@ import design
 import metrics
 import models
 import team
+import testrun
 import fabric_config
 import hermes_api
 from github_api import GitHub
@@ -139,7 +140,7 @@ def team_bundle(product, out, cfg, ctx, result, run):
     (out / 'delivery.json').write_text(json.dumps(meta))
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         print('head=' + head, file=output)
-        print('check=' + str(state['phase'] == 'check').lower(), file=output)
+        print('check=' + str(state['phase'] in ('check', 'test-check')).lower(), file=output)
 
 
 def lcov(product, files, since_ns=0):
@@ -169,11 +170,25 @@ def lcov(product, files, since_ns=0):
         return None
 
 
-def check_report(product, cfg):
+def check_report(product, cfg, state):
+    """Проверки продукта и тесты. На этапе тестов новые обязаны собираться и падать, на этапе кода — проходят все."""
     started = time.time_ns()
+    red = state['phase'] == 'test-check'
+    stream = product / '.fabric-tests.jsonl'
     with metrics.measure(children=True) as sample:
-        ok, _, log = agent_stage.product_checks(product, cfg)
-    report = dict(sample, log=log[-8000:], head=os.environ['HEAD_SHA'],
+        ok, failed, log = agent_stage.product_checks(product, cfg, tests=cfg.delivery['tests'], stream=stream)
+    try:
+        results, finished = testrun.parse(stream.read_text(errors='replace').splitlines(), str(product))
+    except OSError:
+        results, finished = {}, False
+    problems = ([f'не проходит проверка: {c}' for c in failed]
+                + testrun.judge(results, finished, state['tests'], red=red) + (state['failed'] if red else []))
+    for problem in problems:
+        print('нарушение:', problem.splitlines()[0])
+    print(f'тестов: {len(results)}, нарушений: {len(problems)}')
+    ok = not problems
+    report = dict(sample, log=log[-6000:], head=os.environ['HEAD_SHA'], problems=[p[:1500] for p in problems[:20]],
+                  failures=testrun.failures(results, state['tests']) if red else {},
                   lcov=lcov(product, cfg.engine.files, started))
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         print('report=' + base64.b64encode(json.dumps(report).encode()).decode(), file=output)
@@ -187,6 +202,10 @@ def read_report(raw, head, files):
             raise ValueError
         report = json.loads(base64.b64decode(raw, validate=True))
         if report['head'] != head or not isinstance(report['log'], str) or len(report['log']) > 8000:
+            raise ValueError
+        problems, failures = report.get('problems', []), report.get('failures', {})
+        if (not isinstance(problems, list) or len(problems) > 20 or not isinstance(failures, dict) or len(failures) > 60
+                or not all(isinstance(v, str) and len(v) <= 1500 for v in [*problems, *failures, *failures.values()])):
             raise ValueError
         coverage = report.get('lcov')
         if coverage is not None:
@@ -210,8 +229,8 @@ def publish_team(product, out, cfg, repo, sha, number, run):
     current_main(gh, repo, sha)
     ctx = delivery.context(gh, repo, number, run, cfg, sha)
     branch_base(product, number, ctx)
-    if board.issue_item(gh, cfg.board, ctx['issue']['node_id'])[1] != 'In Progress':
-        raise GateError('карточка покинула разработку')
+    if board.issue_item(gh, cfg.board, ctx['issue']['node_id'])[1] != delivery.COLUMN[ctx['stage']]:
+        raise GateError('карточка покинула этап')
     meta = json.loads((out / 'delivery.json').read_text())
     state, base = meta['state'], ctx['base_sha']
     head = state['head']
@@ -220,13 +239,13 @@ def publish_team(product, out, cfg, repo, sha, number, run):
         raise GateError('изменился контекст исполнения')
     if head != base:
         verify_candidate(product, out, base, head)
-    if state['phase'] == 'check':
+    if state['phase'] in ('check', 'test-check'):
         # Берём статус от Actions. Вывод продукта не определяет ни успех, ни SHA, ни пути публикации.
         status = env['CHECK_RESULT']
         report = read_report(env['CHECK_REPORT'], head, cfg.engine.files)
         if head == base or status not in ('success', 'failure'):
             raise GateError('нет результата проверок для кандидата')
-        team.checked(state, status == 'success', str(report['log']))
+        team.checked(state, status == 'success', report)
         state['checks'].update(head=head, lcov=report.get('lcov'))
         sample = {k: report.get(k) for k in ('seconds', 'cpu_s', 'rss_kib', 'at')}
         meta['events'].append(metrics.event(f'checks-{run}', 'checks', **sample))
@@ -235,12 +254,14 @@ def publish_team(product, out, cfg, repo, sha, number, run):
     if meta['events']:
         agent_stage.comment(gh, repo, number, metrics.marker(meta['events']))
     if state['phase'] == 'accepted':
-        if (head != base or state['checks']['head'] != head or not state['checks']['ok']
-                or not state['coverage']['covered']):
-            raise GateError('лид не может принять непроверенный SHA')
+        if head != base or state['checks']['head'] != head or not state['checks']['ok']:
+            raise GateError('нельзя принять непроверенный SHA')
         # После сбоя REST повторяем только поиск/запись PR, без повторного вызова ролей.
         agent_stage.comment(gh, repo, number, delivery.record(state))
         delivery.publish_pr(gh, repo, ctx['issue'], state)
+        delivery.write_tests(gh, repo, number, state, done=True)
+    elif state['phase'] == 'tests-ready':
+        delivery.write_tests(gh, repo, number, state)
     body = delivery.record(state, agent_stage.neutralize(meta['question'], 2000))
     if head != base:
         agent_stage.git(product, 'push', '--quiet', 'origin', f'{head}:refs/heads/feature/{number}-delivery',
@@ -269,7 +290,7 @@ def team_command(mode, product, cfg, repo, sha, out, context, proposal):
         meta = json.loads((out / 'delivery.json').read_text())
         checkout_checked(product, out, meta['base'], env['HEAD_SHA'])
     elif mode == 'check':
-        return check_report(product, cfg)
+        return check_report(product, cfg, json.loads((out / 'delivery.json').read_text())['state'])
     elif mode == 'publish':
         publish_team(product, out, cfg, repo, sha, int(env['ISSUE']), run)
     else:

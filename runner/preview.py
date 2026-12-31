@@ -143,8 +143,8 @@ def current_pr(gh, repo, number, state, bot):
 
 def ready(gh, repo, cfg, number, state, bot, *, save=None):
     """Только In Progress может передать save и инициировать публикацию. При merge только чтение."""
-    checks, coverage = state.get('checks', {}), state.get('coverage', {})
-    if (state.get('phase') != 'preview' or not state.get('reason') or coverage.get('covered') is not True
+    checks = state.get('checks') or {}
+    if (state.get('phase') != 'preview' or not state.get('reason') or not state.get('tests')
             or checks.get('ok') is not True or checks.get('head') != state.get('head')
             or type(state.get('pr')) is not int or state['pr'] <= 0):
         return None

@@ -20,6 +20,10 @@ class Unavailable(GateError):
     """Временный сбой модели: сделанное в запуске нужно сохранить и продолжить позже."""
 
 
+class Incomplete(GateError):
+    """Модель ответила, но не закончила: имеет смысл спросить ещё раз."""
+
+
 GENERATION = r'call_[a-f0-9]{32}'
 MAX_REPLY = 400_000
 GIGACHAT = 'https://api.aistudio.giga.chat/v1/chat/completions'
@@ -80,11 +84,11 @@ def stream_reply(lines, limit):
             size += len(text)
             finish = choice.get('finish_reason') or finish
         if size > MAX_REPLY:
-            raise GateError('GigaChat: слишком большой ответ')
+            raise Incomplete('ответ слишком длинный')
     if finish is None or not usage:
         raise Unavailable('GigaChat: поток оборван')
     if finish != 'stop':
-        raise GateError('GigaChat: ответ обрезан')
+        raise Incomplete('ответ слишком длинный и оборван')
     return ''.join(parts), usage['prompt_tokens'], usage['completion_tokens']
 
 

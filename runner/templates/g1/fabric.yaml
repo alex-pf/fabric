@@ -1,7 +1,7 @@
 # Контракт G1 для фабрики: https://github.com/alex-pf/fabric/blob/main/docs/product-contract.md
 version: 1
 board: PVT_kwDOFloUFM4BxeU2          # https://github.com/orgs/PF-fabric/projects/1
-stages: [design, develop]
+stages: [design, test, develop]
 humans: [alex-pf]
 trusted_authors: [alex-pf]
 # Аналитика и дизайн
@@ -9,7 +9,7 @@ design:
   api: models
   model: claude-opus-5-6
   max_completion_tokens: 32768
-# Разработка: код и тесты пишет model, планирует и принимает lead, независимо проверяет reviewer
+# TDD: lead раздаёт задачи, model пишет сначала автотесты, потом код, reviewer проверяет тесты и код
 engine:
   name: models
   model: GigaChat-4-708B-A41B
@@ -17,6 +17,7 @@ engine:
   reviewer: claude-opus-5-6
   files: [lib/**, test/**]
 delivery:
+  tests: flutter test --coverage --reporter json  # этап закончен, когда проходят все тесты
   max_tasks: 12
   visual_labels: [ui, ux, visual, экран]
   prices: {}  # подписки: стоимость запроса неизвестна
@@ -27,7 +28,6 @@ setup:
   - flutter pub get
 checks:
   - flutter analyze --no-fatal-infos
-  - flutter test --coverage
 limits:
   fix_rounds: 6
   timeout_minutes: 60

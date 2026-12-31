@@ -175,6 +175,14 @@ def question(api, base, num, text, *, issue_only=False) -> NoReturn:
     raise Waiting('требуется ответ владельца')
 
 
+TESTS = re.compile(r'\n*<!-- fabric:tests -->\n.*?<!-- /fabric:tests -->', re.S)
+
+
+def statement(body):
+    """Постановка без списка автотестов, который ведёт сама фабрика."""
+    return TESTS.sub('', body or '')
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
@@ -334,7 +342,7 @@ def collect(api, num, sha, *, load=False, until=None):
     discussion = [c['body'] for c in comments if c['body'].strip() and
                   (c['user']['login'] in humans or c['user']['login'] == 'pfbot13'
                    and c['body'].startswith((CLARIFICATION, handoff.MARK + '\nDesign: ')))]
-    criteria = acceptance(issue['body'] or '')
+    criteria = acceptance(statement(issue['body']))
     if not criteria:
         for c in reversed(comments):
             if c['user']['login'] in humans and (criteria := acceptance(c['body'])):
@@ -348,7 +356,7 @@ def collect(api, num, sha, *, load=False, until=None):
     if sum(f['size'] for f in files.values()) > MAX_BYTES:
         raise GateError('источники превышают лимит; уточните выбор документов')
     skill = SKILL.read_text()
-    context = {'задача': key, 'заголовок': issue['title'], 'постановка': issue['body'], 'критерии': criteria,
+    context = {'задача': key, 'заголовок': issue['title'], 'постановка': statement(issue['body']) if issue['body'] else issue['body'], 'критерии': criteria,
                'обсуждение': discussion,
                'источники': {p: f['sha'] for p, f in files.items()}}
     if cfg and cfg.delivery:
@@ -356,7 +364,7 @@ def collect(api, num, sha, *, load=False, until=None):
         context['визуальная'] = (any(label['name'].casefold() in labels
                                       for label in issue.get('labels', []))
                                 or bool(re.search(r'(?i)\b(ui|ux|экран\w*|интерфейс\w*|макет\w*|виджет\w*|кнопк\w*|заставк\w*|анимаци\w*)\b',
-                                                  '\n'.join([issue['title'], issue['body'] or '', *discussion]))))
+                                                  '\n'.join([issue['title'], statement(issue['body']), *discussion]))))
     profile = cfg.design if cfg else default_profile()
     if profile == default_profile():  # прежняя версия контекста OpenAI побайтово
         version = digest(['hosted-openai-design-v3', model_name(), sha, skill, context])

@@ -7,7 +7,8 @@ from design import GateError
 from handoff import MARK
 
 PREFIX = '<!-- fabric:delivery:v1 '
-GRANT = re.compile(r'<!-- fabric:dispatch (\d+) \S+ -->\n<!-- fabric:grant (\d+) -->')
+GRANT = re.compile(r'<!-- fabric:dispatch (\d+) \S+ -->\n<!-- fabric:grant (\d+)(?: (test|code)( restart)?)? -->')
+COLUMN = {'test': 'Test Dev', 'code': 'In Progress'}
 DESIGN = re.compile(r'<!-- fabric:design:v3 ([a-f0-9]{64}) -->\n')
 
 
@@ -28,6 +29,31 @@ def checkpoint(body):
         return json.loads(line[len(PREFIX):-4])
 
 
+def tests_block(state, *, done=False):
+    """Список автотестов для описания задачи."""
+    rows = [f'- [{"x" if done else " "}] **{t["id"]}** · {t["ac"]} · {t["name"]}' + ('' if t['red'] else ' _(прежнее поведение)_')
+            + f' — `{t["file"]}`' for t in state['tests']]
+    note = 'все проходят' if done else 'написаны до кода и пока не проходят'
+    return f'<!-- fabric:tests -->\n## Автотесты\n\nВсего {len(rows)}, {note}.\n\n' + '\n'.join(rows) + '\n<!-- /fabric:tests -->'
+
+
+def write_tests(gh, repo, number, state, *, done=False):
+    path = f'/repos/{repo}/issues/{number}'
+    body = gh.rest('GET', path).get('body') or ''
+    wanted = design.statement(body).rstrip() + '\n\n' + tests_block(state, done=done)
+    if wanted != body:
+        gh.rest('PATCH', path, {'body': wanted})
+
+
+def same_product(gh, repo, old, new, patterns):
+    """main ушёл вперёд, но код и тесты продукта в нём те же: например, обновилась версия Fabric."""
+    from fabric_config import matches
+    diff = gh.rest('GET', f'/repos/{repo}/compare/{old}...{new}')
+    files = diff.get('files') or []
+    return (diff.get('status') == 'ahead' and len(files) < 300
+            and not any(matches(name, patterns) for f in files for name in (f['filename'], f.get('previous_filename'))))
+
+
 def authorized(comments, bot, run):
     design.check_history(comments, bot)
     grant, state, design_id = None, {}, 0
@@ -44,7 +70,7 @@ def authorized(comments, bot, run):
             grant = None
     if not design_id or not grant or (int(grant[1]), int(grant[2])) != (run, design_id):
         raise GateError('нет разрешения диспетчера на этот запуск и версию дизайна')
-    return design_id, state
+    return design_id, state, grant[3] or 'code', bool(grant[4])
 
 
 def context(gh, repo, number, run, cfg, sha):
@@ -52,7 +78,7 @@ def context(gh, repo, number, run, cfg, sha):
     import agent_stage
     import dataclasses
     comments = gh.paged(f'/repos/{repo}/issues/{number}/comments')
-    ident, state = authorized(comments, agent_stage.bot_login(), run)
+    ident, state, stage, restart = authorized(comments, agent_stage.bot_login(), run)
     if repo != design.REPO:
         raise GateError('Design подключён только для G1')
     try:
@@ -63,8 +89,10 @@ def context(gh, repo, number, run, cfg, sha):
         raise GateError('нет ответа человека на последний вопрос')
     fingerprint = design.digest([issue.title, issue.body, issue.design])
     if state:
-        if (state['main'], state['design_id'], state['fingerprint']) != (sha, ident, fingerprint):
-            raise GateError('изменились main, дизайн или постановка')
+        if (state['design_id'], state['fingerprint']) != (ident, fingerprint):
+            raise GateError('изменились дизайн или постановка')
+        if state['main'] != sha and not same_product(gh, repo, state['main'], sha, cfg.engine.files):
+            raise GateError('в main изменился код продукта')
         criteria = state['criteria']
     else:
         version, ctx, _ = design.collect(gh.rest, str(number), sha, until=ident)
@@ -73,18 +101,23 @@ def context(gh, repo, number, run, cfg, sha):
         criteria = ctx['критерии']
         design.validate(issue.design.split('\n\n', 1)[-1], criteria, visual=ctx.get('визуальная', False))
     import metrics
+    import team
+    # Пока у задачи нет своих коммитов, база — текущий main.
+    base = sha if state.get('head', sha) == state.get('main', sha) else state['head']
+    state = team.begin(state, stage, restart)
     used = [row['id'] for row in metrics.read(comments, agent_stage.bot_login(), number)]
     return dict(issue=dataclasses.asdict(issue), design_id=ident, criteria=criteria, state=state, used=used,
-                fingerprint=fingerprint, main=sha, base_sha=state.get('head', sha))
+                fingerprint=fingerprint, main=sha, base_sha=base, stage=stage)
 
 
 def publish_pr(gh, repo, issue, state):
     import agent_stage
     number = issue['number']
     branch = f'feature/{number}-delivery'
-    evidence = '\n'.join(f'- {ac} — {test}' for ac, test in state['coverage']['evidence'].items())
-    body = (f'Closes #{number}\n\n## Решение лида\n\n{state["reason"]}\n\n## Покрытие\n\n{evidence}\n\n'
-            f'Зелёные проверки на `{state["head"]}`. Ожидается стенд.\n\n'
+    tests = '\n'.join(f'- {t["id"]} · {t["ac"]} · {t["name"]}' for t in state['tests'])
+    notes = '\n'.join('- ' + ' '.join(n.split()) for n in state['notes']) or 'Замечаний нет.'
+    body = (f'Closes #{number}\n\n## Что сделано\n\n{state["reason"]}\n\n## Замечания ревью кода\n\n{notes}\n\n'
+            f'## Автотесты, все проходят\n\n{tests}\n\nЗелёные проверки на `{state["head"]}`. Ожидается стенд.\n\n'
             f'[Дизайн]({issue["design_url"]})')
     payload = dict(title=f'feat: {issue["title"][:90]} (#{number})', body=agent_stage.neutralize(body))
     pr = agent_stage.find_pr(gh, repo, branch)
@@ -94,4 +127,7 @@ def publish_pr(gh, repo, issue, state):
         gh.rest('PATCH', f'/repos/{repo}/pulls/{pr["number"]}', payload)
     else:
         pr = gh.rest('POST', f'/repos/{repo}/pulls', dict(payload, head=branch, base='main'))
+    # Новый HEAD — новая публикация стенда и новое ревью.
+    for key in ('preview_run', 'review_url'):
+        state.pop(key, None)
     state.update(phase='preview', pr=pr['number'])

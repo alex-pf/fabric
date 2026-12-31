@@ -14,7 +14,7 @@ import board
 from github_api import GitHubError
 
 PREFIX = '<!-- fabric:metrics:v1 '
-ROLES = ('design', 'lead-plan', 'implementer', 'tester', 'coverage', 'lead-review', 'checks', 'agent')
+ROLES = ('design', 'test-plan', 'test-review', 'code-plan', 'review', 'stub', 'updater', 'lead-plan', 'implementer', 'tester', 'coverage', 'lead-review', 'checks', 'agent')
 FIELDS = ('seconds', 'cpu_s', 'rss_kib', 'input', 'output', 'usd')
 
 

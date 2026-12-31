@@ -28,6 +28,19 @@ jobs:
       - run: pip install --require-hashes -r runner/requirements.txt
       - run: python3 -m unittest discover -s runner/tests -v
 
+  flutter-report:
+    name: flutter-report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Разбор отчёта настоящего Flutter
+        run: |
+          git clone --quiet --depth 1 --branch stable https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          flutter create --quiet --empty "$RUNNER_TEMP/app" > /dev/null
+          python3 runner/tests/flutter_report.py "$RUNNER_TEMP/app"
+
   actionlint:
     name: actionlint
     runs-on: ubuntu-latest
