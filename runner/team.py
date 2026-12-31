@@ -12,7 +12,7 @@ import re
 from design import GateError, MAX_BYTES
 from fabric_config import is_test, matches
 import metrics
-from models import Incomplete, Unavailable
+from models import Filtered, Incomplete, Unavailable
 import testrun
 
 GOAL = 6000   # одна задача
@@ -31,7 +31,10 @@ WORKERS = ('Исполнители — более слабая модель. К�
            'точной спецификацией (обычно до 3000 знаков, не больше 6000; все goal вместе до 30000). Исполнитель '
            'возвращает файл целиком. file — один путь по маскам writable, один файл не повторяется в разных задачах. '
            'context — до 8 файлов с нужными API и образцами. Задачи идут по порядку: следующая видит результат '
-           'предыдущих. ')
+           'предыдущих. Критерии и дизайн исполнитель не видит: всё нужное напиши в goal. '
+           'Пиши о действиях игры нейтрально и технически: «объект удаляется, запускается эффект», а не о гибели, взрывах '
+           'и ударах. Фильтр содержания исполнителя отклоняет такие фразы; если в failed есть отказ фильтра, перепиши '
+           'goal другими словами. ')
 PROMPTS = {
     'test-plan': 'Ты лид команды, которая работает по TDD. Сейчас пишутся только автотесты, реализации ещё нет. ' + WORKERS +
                  'Сначала stubs: заготовки нового API в исходниках, чтобы тесты собирались. Заготовка объявляет классы, '
@@ -189,7 +192,7 @@ def checked(state, success, report):
     if success:
         state['phase'] = 'test-review' if testing else 'review'
     else:
-        state.update(phase='test-repair' if testing else 'repair', feedback='Проверки не прошли: смотри problems и checks.')
+        state.update(phase='test-repair' if testing else 'repair', feedback='Проверки не прошли: смотри problems, failed и checks.')
 
 
 def begin(state, stage, restart):
@@ -255,6 +258,9 @@ def work(cfg, context, run, result):
             note = f'\n\nПрошлый ответ отклонён: {problem}. Исправь.' if problem else ''
             try:
                 doc = call(role, prompt, source + note)
+            except Filtered as exc:
+                print(f'{role}: {exc}', flush=True)
+                return None, str(exc)
             except Incomplete as exc:
                 doc, problem = None, str(exc)
             if doc is not None:
@@ -268,7 +274,7 @@ def work(cfg, context, run, result):
     def ask(role, validate, **details):
         request = dict(issue=context['issue'], criteria=criteria, files=files, round=state['round'],
                        feedback=state['feedback'], problems=state.get('problems'), checks=state.get('checks'),
-                       tests=state['tests'], **details)
+                       tests=state['tests'], failed=state.get('failed'), **details)
 
         def parse(doc):
             reply = parse_json(doc)
@@ -288,8 +294,7 @@ def work(cfg, context, run, result):
         for task in state['tasks'][state['index']:]:
             path, role = task['file'], task['role']
             shown = {p: files[p] for p in [path, *task['context']] if p in files}
-            source = ('Критерии приёмки:\n' + '\n'.join(f'{k}: {v}' for k, v in criteria.items())
-                      + '\n\nЗадача:\n' + task['goal'] + '\n\nФайл задачи:\n' + path
+            source = ('Задача:\n' + task['goal'] + '\n\nФайл задачи:\n' + path
                       + ('' if path in files else ' (новый)') + '\n\nТекущий код:\n'
                       + '\n'.join(f'=== FILE: {p} ===\n{body}\n=== END FILE ===' for p, body in shown.items()))
             body, problem = attempt(role, FILES + PROMPTS[role], source,

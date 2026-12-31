@@ -269,6 +269,14 @@ class Team(unittest.TestCase):
         with self.assertRaisesRegex(design.GateError, 'skip'):
             self.team.parse_file(f'=== FILE: {self.T1} ===\n# skip\n{self.ONE}\n=== END FILE ===', dict(role='tester', file=self.T1), {})
 
+    def test_content_filter_goes_back_to_lead_without_repeats(self):
+        from models import Filtered
+        self.context['criteria'] = {'AC1': 'капсула взрывается'}
+        result = self.step([self.plan, self.written[0], Filtered('фильтр содержания')])
+        self.assertIn('фильтр', result['state']['failed'][0])
+        self.assertIn('взрывается', self.calls[0][2])
+        self.assertNotIn('взрывается', ''.join(c[2] for c in self.calls[1:]))
+
     def test_cut_answer_is_asked_again(self):
         from models import Incomplete
         result = self.step([self.plan, Incomplete('оборван'), *self.written])
