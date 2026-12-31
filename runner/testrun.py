@@ -12,8 +12,11 @@ def count_tests(path, text):
 
 
 def parse(lines, root=''):
-    """{(файл, имя): (исход, ошибка)}. Исход: passed, failed, skipped; несобранный файл — имя `(сборка)`."""
-    suites, tests, errors, results, finished = {}, {}, {}, {}, False
+    """{(файл, имя): (исход, ошибка)}. Исход: passed, failed, skipped; несобранный файл — имя `(сборка)`.
+
+    Второе значение: None — прогон оборван, False — закончен с ошибками, True — успешен.
+    """
+    suites, tests, errors, results, finished = {}, {}, {}, {}, None
     for line in lines:
         if not line.startswith('{'):
             continue
@@ -41,14 +44,14 @@ def parse(lines, root=''):
             outcome = 'skipped' if event.get('skipped') else 'passed' if event.get('result') == 'success' else 'failed'
             results[path, name] = (outcome, errors.get(event['testID'], ''))
         elif kind == 'done':
-            finished = True
+            finished = event.get('success') is True
     return results, finished
 
 
 def judge(results, finished, planned, *, red):
     """Нарушения по-русски. `red`: этап тестов — новые обязаны падать; иначе проходит всё."""
     problems = []
-    if not finished:
+    if finished is None:
         problems.append('прогон тестов не завершился')
     files = {t['file']: t for t in planned}
     for (path, name), (outcome, error) in sorted(results.items()):
@@ -68,6 +71,8 @@ def judge(results, finished, planned, *, red):
                 problems.append(f'{item["id"]} {path}: проходит без реализации, значит ничего не проверяет')
             elif outcome == 'failed' and not (red and item['red']):
                 problems.append(f'{item["id"]} {path}: {"проверка прежнего поведения" if red else "тест"} не проходит\n{error}')
+    if not red and finished is False and not problems:
+        problems.append('прогон тестов завершился с ошибкой вне отдельных тестов')
     return problems
 
 

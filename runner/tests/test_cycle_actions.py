@@ -193,7 +193,7 @@ class Actions(unittest.TestCase):
         self.tests_ready()
         old = self.sha
         seed = self.clone('bump')
-        (seed/'other.yml').write_text('x')
+        (seed/'NOTES.md').write_text('x')
         self.git(seed, 'add', '.')
         self.git(seed, '-c','user.name=t','-c','user.email=t@example.org','commit','-m','bump')
         self.git(seed, 'push', 'origin', 'main')
@@ -201,7 +201,7 @@ class Actions(unittest.TestCase):
         self.changed = ['lib/a.py']
         with self.assertRaisesRegex(design.GateError, 'код продукта'):
             self.cycle([], grant='code')
-        self.changed = ['other.yml']
+        self.changed = ['NOTES.md']
         state = self.cycle([dict(tasks=[task('lib/a.py')]), dict(write={'lib/a.py':'def x(): return 1'})], grant='code')
         self.assertEqual((state['phase'], state['main']), ('review', self.sha))
         self.assertNotEqual(old, self.sha)

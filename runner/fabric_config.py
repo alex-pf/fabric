@@ -122,8 +122,8 @@ def delivery_config(raw, engine, stages):
     cfg = _mapping(raw, 'delivery', set(), urls | {'max_tasks', 'visual_labels', 'prices', 'tests'})
     if urls & cfg.keys() and not urls <= cfg.keys():
         raise ConfigError('delivery: для внешнего стенда нужны оба URL')
-    if engine.name not in REMOTE or stages != STAGES:
-        raise ConfigError('delivery: нужны models или hermes-api и stages: [design, test, develop]')
+    if engine.name != 'models' or stages != STAGES:
+        raise ConfigError('delivery: нужны engine.name: models и stages: [design, test, develop]')
     if len({is_test(p) for p in engine.files}) != 2:
         raise ConfigError('delivery: нужны и исходники, и тесты в engine.files')
     result = {}

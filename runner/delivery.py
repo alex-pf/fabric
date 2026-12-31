@@ -45,13 +45,15 @@ def write_tests(gh, repo, number, state, *, done=False):
         gh.rest('PATCH', path, {'body': wanted})
 
 
-def same_product(gh, repo, old, new, patterns):
-    """main ушёл вперёд, но код и тесты продукта в нём те же: например, обновилась версия Fabric."""
-    from fabric_config import matches
+HARMLESS = re.compile(r'\.github/.*|docs/.*|\.fabric\.yaml|[A-Za-z_-]+\.md')
+
+
+def same_product(gh, repo, old, new):
+    """main ушёл вперёд, но на код, тесты и зависимости это не влияет: например, обновилась версия Fabric."""
     diff = gh.rest('GET', f'/repos/{repo}/compare/{old}...{new}')
     files = diff.get('files') or []
     return (diff.get('status') == 'ahead' and len(files) < 300
-            and not any(matches(name, patterns) for f in files for name in (f['filename'], f.get('previous_filename'))))
+            and all(HARMLESS.fullmatch(name) for f in files for name in (f['filename'], f.get('previous_filename')) if name))
 
 
 def authorized(comments, bot, run):
@@ -91,7 +93,7 @@ def context(gh, repo, number, run, cfg, sha):
     if state:
         if (state['design_id'], state['fingerprint']) != (ident, fingerprint):
             raise GateError('изменились дизайн или постановка')
-        if state['main'] != sha and not same_product(gh, repo, state['main'], sha, cfg.engine.files):
+        if state['main'] != sha and not same_product(gh, repo, state['main'], sha):
             raise GateError('в main изменился код продукта')
         criteria = state['criteria']
     else:

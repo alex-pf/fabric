@@ -109,6 +109,8 @@ def parse_file(doc, task, files):
         raise GateError(f'пустой или повреждённый файл: {path}')
     if body == files.get(path):
         raise GateError('в ответе нет изменений')
+    if task['role'] in ('tester', 'updater') and body.count('skip') > files.get(path, '').count('skip'):
+        raise GateError('тест нельзя пропускать через skip')
     if task['role'] == 'tester' and (n := testrun.count_tests(path, body)) != 1:
         raise GateError(f'в файле должен быть ровно один тест, сейчас {n}')
     return body

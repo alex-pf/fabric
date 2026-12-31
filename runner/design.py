@@ -180,7 +180,7 @@ TESTS = re.compile(r'\n*<!-- fabric:tests -->\n.*?<!-- /fabric:tests -->', re.S)
 
 def statement(body):
     """Постановка без списка автотестов, который ведёт сама фабрика."""
-    return TESTS.sub('', body or '')
+    return TESTS.sub('', body or '').rstrip()
 
 
 def digest(value):

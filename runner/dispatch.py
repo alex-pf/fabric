@@ -21,6 +21,7 @@ import delivery
 import design
 import metrics
 import preview
+import team
 from github_api import GitHub, GitHubError  # noqa: E402
 
 QUICK_RETRIES = 2
@@ -72,6 +73,8 @@ class Card:
     design_ready: bool = False
     design_body: str = ''
     grant_id: int = 0
+    grant_stage: str = ''          # этап последнего запуска: test или code
+    grant_restart: bool = False    # последний запуск выполнял возврат человека
     commented: bool = False        # человек ответил после последней контрольной точки
 
     @property
@@ -93,6 +96,7 @@ def read_card(item: dict, comments: list, bot: str, humans: set) -> Card:
             elif m := DISPATCH.match(body):
                 grant = delivery.GRANT.match(body)
                 card.grant_id = int(grant[2]) if grant else 0
+                card.grant_stage, card.grant_restart = (grant[3] or 'code', bool(grant[4])) if grant else ('', False)
                 card.run_id, card.run_at, card.quota_after_run = int(m[1]), parse_ts(m[2]), False
             elif m := REQUEUE.match(body):
                 card.last_requeue = parse_ts(m[1])
@@ -311,6 +315,12 @@ class Dispatcher:
             self.move(card, DESIGN)
             return False
         fresh_tests = testing and not card.run_id  # человек только что одобрил дизайн
+        if self.cfg.delivery and card.run_id and card.state and card.state.get('run') != card.run_id:
+            # Прошлый запуск не оставил контрольной точки: повторяем его же, с лимитом попыток.
+            restart = False
+            repeat = card.grant_restart and card.grant_stage == ('test' if testing else 'code')
+        else:
+            repeat = restart
         if self.cfg.delivery and card.status in (TEST_DEV, 'In Progress') and not restart and not fresh_tests and (
                 card.state.get('run') != card.run_id or card.state.get('phase') == 'accepted'):
             if not card.run_id or card.grant_id != card.design_id or not self.requeue(card):
@@ -333,7 +343,7 @@ class Dispatcher:
             self.comment(card.number, f'{MARK_HUMAN}\nGitHub не подтвердил ID запуска. Проверьте Actions '
                          'и верните карточку в Design Approved после завершения запуска.')
             return True
-        stage = f' {"test" if testing else "code"}{" restart" if restart else ""}' if self.cfg.delivery else ''
+        stage = f' {"test" if testing else "code"}{" restart" if repeat else ""}' if self.cfg.delivery else ''
         grant = f'<!-- fabric:grant {card.design_id}{stage} -->\n' if self.gated else ''
         self.comment(card.number, f'<!-- fabric:dispatch {run_id} {iso(now())} -->\n{grant}'
                      f'Fabric: {"автотесты переданы" if testing else "задача передана"} агенту `{self.cfg.engine.name}/{self.cfg.engine.model}`'
@@ -426,9 +436,14 @@ class Dispatcher:
                     if card.state.get('phase') == 'tests-ready' and not card.state.get('announced'):
                         self.tests_ready(card)
                     else:
-                        if card.state.get('run') == card.run_id and card.state.get('phase') in ('tests-ready', 'preview'):
+                        if card.state.get('phase') in ('tests-ready', 'preview'):
                             returned.add(card.number)
                         resume.append(card)
+                elif self.cfg.delivery and card.state.get('phase') in team.TEST_PHASES and card.grant_stage != 'code':
+                    # Начать разработку может только перенос в Design Approved: это одобрение тестов.
+                    back = TEST_REVIEW if card.state.get('announced') else TEST_DEV
+                    self.log(f'#{card.number}: автотесты не одобрены — возврат в {back}')
+                    self.move(card, back)
                 elif self.cfg.delivery:
                     if card.state.get('phase') == 'preview' and card.state.get('review_url') and card.commented:
                         self.log(f'#{card.number}: человек вернул задачу с замечаниями — доработка')

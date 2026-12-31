@@ -123,6 +123,27 @@ class Discussion(unittest.TestCase):
         self.assertNotEqual(ver, updated)
         self.assertEqual(ctx['обсуждение'], ['Нужна кнопка'])
 
+    def test_tests_block_never_changes_the_statement(self):
+        import delivery
+        state = dict(tests=[dict(id='T1', ac='AC1', name='x', red=True, file='test/x_test.dart')])
+        for body in ['Текст\n\n', 'Текст\r\n', '']:
+            gh = Mock()
+            gh.rest.return_value = dict(body=body)
+            delivery.write_tests(gh, 'a/b', 7, state)
+            written = gh.rest.call_args.args[2]['body']
+            self.assertEqual(design.statement(written), design.statement(body))
+            gh.rest.return_value = dict(body=written)
+            delivery.write_tests(gh, 'a/b', 7, state, done=True)
+            self.assertEqual(gh.rest.call_args.args[2]['body'].count('## Автотесты'), 1)
+
+    def test_dependency_change_in_main_stops_the_task(self):
+        import delivery
+        for files, same in [(['.github/workflows/a.yml', '.fabric.yaml', 'docs/a.md', 'README.md'], True),
+                            (['pubspec.yaml'], False), (['pubspec.lock'], False), (['lib/a.dart'], False), (['web/index.html'], False)]:
+            gh = Mock()
+            gh.rest.return_value = dict(status='ahead', files=[dict(filename=f) for f in files])
+            self.assertEqual(delivery.same_product(gh, 'a/b', 'x', 'y'), same, files)
+
     def test_reply_after_design_keeps_approved_version(self):
         self.comments += [dict(id=1, user={'login':'owner'}, body='Нужна кнопка')]
         before = self.collect()[0]
@@ -244,6 +265,10 @@ class Team(unittest.TestCase):
         self.assertEqual(self.team.parse_file(f'=== FILE: {self.T1} ===\n```python\nx\n```\n=== END FILE ===',
                                               dict(role='updater', file=self.T1), {}), 'x\n')
 
+    def test_skip_is_not_a_way_to_pass(self):
+        with self.assertRaisesRegex(design.GateError, 'skip'):
+            self.team.parse_file(f'=== FILE: {self.T1} ===\n# skip\n{self.ONE}\n=== END FILE ===', dict(role='tester', file=self.T1), {})
+
     def test_cut_answer_is_asked_again(self):
         from models import Incomplete
         result = self.step([self.plan, Incomplete('оборван'), *self.written])
@@ -299,7 +324,7 @@ class Team(unittest.TestCase):
 class TestRun(unittest.TestCase):
     PLANNED = [dict(id='T1', file='test/a_test.dart', red=True), dict(id='T2', file='test/b_test.dart', red=False)]
 
-    def stream(self, *rows, done=True):
+    def stream(self, *rows, done=True, ok=True):
         import json
         events = [dict(type='suite', suite=dict(id=i, path='/p/'+path)) for i, (path, *_) in enumerate(rows)]
         for i, (path, name, result, error) in enumerate(rows):
@@ -307,11 +332,11 @@ class TestRun(unittest.TestCase):
             if error:
                 events.append(dict(type='error', testID=i, error=error))
             events.append(dict(type='testDone', testID=i, result=result, hidden=False, skipped=False))
-        return ['Downloading…', *map(json.dumps, events), *([json.dumps(dict(type='done', success=True))] if done else [])]
+        return ['Downloading…', *map(json.dumps, events), *([json.dumps(dict(type='done', success=ok))] if done else [])]
 
-    def judge(self, *rows, red=True, done=True):
+    def judge(self, *rows, red=True, **kwargs):
         import testrun
-        results, finished = testrun.parse(self.stream(*rows, done=done), '/p')
+        results, finished = testrun.parse(self.stream(*rows, **kwargs), '/p')
         return testrun.judge(results, finished, self.PLANNED, red=red)
 
     def test_red_stage(self):
@@ -329,6 +354,7 @@ class TestRun(unittest.TestCase):
     def test_code_stage_needs_everything_green(self):
         rows = [('test/a_test.dart', 'a', 'success', ''), ('test/b_test.dart', 'b', 'success', '')]
         self.assertEqual(self.judge(*rows, red=False), [])
+        self.assertIn('завершился с ошибкой', self.judge(*rows, red=False, ok=False)[0])
         self.assertIn('не проходит', self.judge(('test/a_test.dart', 'a', 'failure', 'x'), rows[1], red=False)[0])
 
     def test_counts_tests_in_dart(self):
@@ -556,6 +582,30 @@ class Timer(unittest.TestCase):
         self.move('Test Dev')
         self.tick()
         self.assertEqual(delivery.authorized(self.gh.comments[7], 'pfbot13', 555)[2:], ('test', True))
+
+    def test_moving_to_in_progress_is_not_an_approval_of_tests(self):
+        self.test_design_then_tests_then_code_each_step_approved_by_human()
+        self.move('In Progress')
+        self.tick()
+        self.assertEqual((self.gh.status(7), len(self.gh.dispatched)), ('Test Review', 1))
+
+    def test_crashed_rework_keeps_the_request_and_the_attempt_limit(self):
+        import delivery
+        for phase, column, stage in [('tests-ready', 'Test Dev', 'test'), ('preview', 'In Progress', 'code'), ('preview', 'Test Dev', 'test')]:
+            with self.subTest(phase=phase, column=column):
+                self.setUp()
+                self.approved(status=column)
+                ident = self.gh.next_comment
+                self.gh.say(7, 'pfbot13', f'<!-- fabric:dispatch 777 2026-02-01T10:00:00Z -->\n<!-- fabric:grant {ident} code -->')
+                self.gh.say(7, 'pfbot13', delivery.record(dict(phase=phase, run=777, design_id=ident, head='a'*40, pr=8, announced=True,
+                                                               review_url='https://x/', tests=[dict(id='T1')])))
+                self.gh.say(7, 'editor', 'доработай')
+                self.gh.runs.update({777: 'completed:success', 555: 'completed:failure'})
+                for _ in range(6):
+                    self.tick()
+                # Возврат человека, затем два немедленных повтора; дальше действует пауза.
+                self.assertEqual(self.gh.dispatched, ['7']*3)
+                self.assertEqual(delivery.authorized(self.gh.comments[7], 'pfbot13', 555)[2:], (stage, True))
 
     def test_design_approved_without_tests_goes_to_test_dev(self):
         self.approved()

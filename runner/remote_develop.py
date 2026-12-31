@@ -180,7 +180,7 @@ def check_report(product, cfg, state):
     try:
         results, finished = testrun.parse(stream.read_text(errors='replace').splitlines(), str(product))
     except OSError:
-        results, finished = {}, False
+        results, finished = {}, None
     problems = ([f'не проходит проверка: {c}' for c in failed]
                 + testrun.judge(results, finished, state['tests'], red=red) + (state['failed'] if red else []))
     for problem in problems:
