@@ -10,7 +10,7 @@ import re
 from design import GateError, MAX_BYTES
 from fabric_config import is_test, matches
 import metrics
-from models import Unavailable
+from models import Incomplete, Unavailable
 
 GOAL = 6000   # одна задача
 PLAN = 30000  # все goal вместе: план хранится в комментарии issue, его размер ограничен
@@ -167,12 +167,16 @@ def work(cfg, context, run, result):
         problem = ''
         for _ in range(ATTEMPTS):
             note = f'\n\nПрошлый ответ отклонён: {problem}. Исправь.' if problem else ''
-            doc = call(role, prompt, source + note)
             try:
-                return parse(doc), ''
-            except GateError as exc:
-                problem = str(exc)
-                print(f'{role}: ответ отклонён ({problem})', flush=True)
+                doc = call(role, prompt, source + note)
+            except Incomplete as exc:
+                doc, problem = None, str(exc)
+            if doc is not None:
+                try:
+                    return parse(doc), ''
+                except GateError as exc:
+                    problem = str(exc)
+            print(f'{role}: ответ отклонён ({problem})', flush=True)
         return None, problem
 
     def ask(role, validate, **details):
