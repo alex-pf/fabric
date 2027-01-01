@@ -556,7 +556,8 @@ class Timer(unittest.TestCase):
         self.tick()
         self.assertEqual(self.gh.status(7), 'Design')
 
-    def test_design_then_tests_then_code_each_step_approved_by_human(self):
+    def tests_written(self):
+        """Дизайн одобрен, тесты готовы, следующий тик начнёт разработку."""
         import delivery
         self.move('Design')
         self.gh.say(7, 'pfbot13', '<!-- fabric:design:v3 ' + 'c'*64 + ' -->\n**Design**\nСтатус: готово')
@@ -566,47 +567,59 @@ class Timer(unittest.TestCase):
         self.assertEqual(self.gh.status(7), 'Design Review')
         self.tick()
         self.assertFalse(self.gh.dispatched)
-        self.move('Test Dev')
-        self.tick()
-        self.assertEqual(delivery.authorized(self.gh.comments[7], 'pfbot13', 555), (ident, {}, 'test', False))
-        self.assertEqual(self.gh.status(7), 'Test Dev')
-        state = dict(phase='tests-ready', run=555, design_id=ident, tests=[dict(id='T1')])
-        self.gh.say(7, 'pfbot13', delivery.record(state))
-        self.tick()
-        self.assertEqual((self.gh.status(7), len(self.gh.dispatched)), ('Test Review', 1))
-        self.assertIn('Автотесты готовы: 1', self.gh.posted[-1][1])
-        self.tick()
-        self.assertEqual(len(self.gh.dispatched), 1)
-        return ident
-
-    def test_approved_tests_start_code(self):
-        import delivery
-        ident = self.test_design_then_tests_then_code_each_step_approved_by_human()
         self.move('Design Approved')
         self.tick()
-        self.assertEqual(self.gh.status(7), 'In Progress')
-        self.assertEqual(delivery.authorized(self.gh.comments[7], 'pfbot13', 555)[2:], ('code', False))
+        self.assertEqual(self.gh.status(7), 'Test Dev')
+        self.assertEqual(delivery.authorized(self.gh.comments[7], 'pfbot13', 555), (ident, {}, 'test', False))
+        self.gh.say(7, 'pfbot13', delivery.record(dict(phase='tests-ready', run=555, design_id=ident, tests=[dict(id='T1')])))
+        return ident
 
-    def test_returned_tests_are_reworked(self):
+    def test_approved_design_goes_through_tests_to_code_without_a_stop(self):
         import delivery
-        self.test_design_then_tests_then_code_each_step_approved_by_human()
+        ident = self.tests_written()
+        self.tick()
+        self.assertEqual((self.gh.status(7), len(self.gh.dispatched)), ('In Progress', 2))
+        self.assertIn('Автотесты готовы: 1', self.gh.posted[-2][1])
+        self.assertEqual(delivery.authorized(self.gh.comments[7], 'pfbot13', 555)[::2], (ident, 'code'))
+        self.gh.runs[555] = 'in_progress:'
+        self.tick()
+        self.assertEqual(len(self.gh.dispatched), 2)
+
+    def test_failed_move_or_start_after_tests_continues_to_code(self):
+        import delivery
+        for blocked in ('move', 'rest'):
+            with self.subTest(blocked=blocked):
+                self.setUp()
+                self.tests_written()
+                if blocked == 'move':
+                    with patch('board.move', side_effect=OSError):
+                        self.tick()
+                    self.assertEqual(self.gh.status(7), 'Test Dev')
+                else:
+                    self.gh.say(7, 'pfbot13', self.gh.comments[7][-1]['body'])
+                    self.move('In Progress')
+                self.tick()
+                self.assertEqual((self.gh.status(7), len(self.gh.dispatched)), ('In Progress', 2))
+                self.assertEqual(delivery.authorized(self.gh.comments[7], 'pfbot13', 555)[2:], ('code', False))
+
+    def test_comment_and_move_back_reworks_the_tests(self):
+        import delivery
+        self.tests_written()
+        self.tick()
         self.gh.say(7, 'editor', 'добавь тест на границу')
         self.move('Test Dev')
+        self.gh.runs[555] = 'completed:failure'
         self.tick()
         self.assertEqual(delivery.authorized(self.gh.comments[7], 'pfbot13', 555)[2:], ('test', True))
 
-    def test_failed_move_after_announcement_does_not_restart_tests(self):
-        self.test_design_then_tests_then_code_each_step_approved_by_human()
-        self.move('Test Dev')
-        posted = len(self.gh.posted)
+    def test_unfinished_tests_cannot_be_skipped(self):
+        import delivery
+        self.approved(status='In Progress')
+        ident = self.gh.next_comment
+        self.gh.say(7, 'pfbot13', f'<!-- fabric:dispatch 555 2026-02-01T10:00:00Z -->\n<!-- fabric:grant {ident} test -->')
+        self.gh.say(7, 'pfbot13', delivery.record(dict(phase='test-repair', run=555, design_id=ident, tests=[])))
         self.tick()
-        self.assertEqual((self.gh.status(7), len(self.gh.dispatched), len(self.gh.posted)), ('Test Review', 1, posted))
-
-    def test_moving_to_in_progress_is_not_an_approval_of_tests(self):
-        self.test_design_then_tests_then_code_each_step_approved_by_human()
-        self.move('In Progress')
-        self.tick()
-        self.assertEqual((self.gh.status(7), len(self.gh.dispatched)), ('Test Review', 1))
+        self.assertEqual((self.gh.status(7), self.gh.dispatched), ('Test Dev', []))
 
     def test_crashed_rework_keeps_the_request_and_the_attempt_limit(self):
         import delivery
