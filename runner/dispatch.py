@@ -31,7 +31,7 @@ DISPATCH = re.compile(r'<!-- fabric:dispatch (\d+) (\S+) -->')
 REQUEUE = re.compile(r'<!-- fabric:requeue (\S+) (fail|quota) -->')
 QUOTA = re.compile(r'<!-- fabric:quota-until (\S+) -->')
 DESIGN, DESIGN_REVIEW, DESIGN_APPROVED = 'Design', 'Design Review', 'Design Approved'
-TEST_DEV, TEST_REVIEW = 'Test Dev', 'Test Review'
+TEST_DEV = 'Test Dev'
 DESIGN_PREFIX = '<!-- fabric:design:v'
 ACTIVE = {'queued', 'in_progress', 'waiting', 'requested', 'pending'}
 DISPATCH_GRACE = timedelta(minutes=10)  # запуск, ещё не видимый в API, считаем живым
@@ -268,22 +268,21 @@ class Dispatcher:
                          f'Карточка остаётся в {DESIGN}. Уточните задачу комментарием в issue — '
                          'следующий тик запустит Design заново.')
 
-    def tests_ready(self, card: Card) -> None:
-        """Тесты написаны и проверены: карточка ждёт решения человека в Test Review."""
+    def tests_ready(self, card: Card) -> bool:
+        """Тесты написаны и проверены: задача сразу идёт в разработку. True — карточка перенесена."""
         if not self.still_in(card):
-            return
-        if card.state.get('announced'):
-            # Список уже объявлен, но перенос не удался, или карточку вернули без замечаний.
-            self.move(card, TEST_REVIEW)
-            self.log(f'#{card.number}: замечаний к тестам нет — {TEST_REVIEW}')
-            return
-        count = len(card.state['tests'])
-        self.comment(card.number, delivery.record(dict(card.state, announced=True))
-                     + f'\n\nАвтотесты готовы: {count}. Список — в описании задачи, код — в '
-                     f'[ветке](https://github.com/{self.repo}/tree/feature/{card.number}-delivery/test/issue_{card.number}). '
-                     f'Одобрить — перенести в {DESIGN_APPROVED}, начнётся разработка. Доработать — комментарий и перенос в {TEST_DEV}.')
-        self.move(card, TEST_REVIEW)
-        self.log(f'#{card.number}: автотесты готовы — {TEST_REVIEW}')
+            return False
+        if not card.state.get('announced'):
+            count = len(card.state['tests'])
+            self.comment(card.number, delivery.record(dict(card.state, announced=True))
+                         + f'\n\nАвтотесты готовы: {count}, начинается разработка. Список — в описании задачи, код — в '
+                         f'[ветке](https://github.com/{self.repo}/tree/feature/{card.number}-delivery/test/issue_{card.number}). '
+                         f'Если тесты надо изменить, напишите комментарий и перенесите карточку в {TEST_DEV}.')
+        self.move(card, 'In Progress')
+        self.log(f'#{card.number}: автотесты готовы — In Progress')
+        if not self.dry_run:
+            card.status = card.item['fieldValueByName']['name'] = 'In Progress'
+        return True
 
     def review_notice(self, card: Card) -> None:
         """Уведомление «дизайн ждёт ревью»; повторы отсекает сам транспорт по ID дизайна."""
@@ -420,8 +419,7 @@ class Dispatcher:
             if self.cfg.delivery and card.status == DESIGN_APPROVED and card.design_ready and card.state.get('phase') != 'tests-ready':
                 if started - {card.number} or not self.still_in(card):
                     continue
-                # Дизайн одобрен привычной колонкой, но тестов ещё нет: сначала они.
-                self.log(f'#{card.number}: дизайн одобрен, тестов ещё нет — {TEST_DEV}')
+                self.log(f'#{card.number}: дизайн одобрен — {TEST_DEV}')
                 try:
                     self.move(card, TEST_DEV)
                     if not self.dry_run:
@@ -439,16 +437,15 @@ class Dispatcher:
                     self.log(f'#{card.number}: агент работает (запуск {card.run_id})')
                 elif card.status == TEST_DEV:
                     if card.state.get('phase') == 'tests-ready' and card.state.get('run') == card.run_id and not card.commented:
-                        self.tests_ready(card)
+                        if self.tests_ready(card):
+                            resume.append(card)
                     else:
                         if card.state.get('phase') in ('tests-ready', 'preview'):
                             returned.add(card.number)
                         resume.append(card)
-                elif self.cfg.delivery and card.state.get('phase') in team.TEST_PHASES and card.grant_stage != 'code':
-                    # Начать разработку может только перенос в Design Approved: это одобрение тестов.
-                    back = TEST_REVIEW if card.state.get('announced') else TEST_DEV
-                    self.log(f'#{card.number}: автотесты не одобрены — возврат в {back}')
-                    self.move(card, back)
+                elif self.cfg.delivery and card.state.get('phase') in team.TEST_PHASES and card.state['phase'] != 'tests-ready':
+                    self.log(f'#{card.number}: автотесты ещё не готовы — возврат в {TEST_DEV}')
+                    self.move(card, TEST_DEV)
                 elif self.cfg.delivery:
                     if card.state.get('phase') == 'preview' and card.state.get('review_url') and card.commented:
                         self.log(f'#{card.number}: человек вернул задачу с замечаниями — доработка')
@@ -512,7 +509,7 @@ class Dispatcher:
     def ahead(items: list) -> set:
         """Открытые задачи от начала тестов до слияния."""
         return {it['content']['number'] for it in items if it['content'].get('state') != 'CLOSED'
-                and board.status_of(it).lower() in ('test dev', 'test review', 'in progress', 'need review', 'in review', 'approved')}
+                and board.status_of(it).lower() in ('test dev', 'in progress', 'need review', 'in review', 'approved')}
 
     def start_design(self, cards: list, paused: bool) -> int:
         """Todo → Design: одна задача за раз, пока предыдущий Design не готов или не ждёт человека."""
